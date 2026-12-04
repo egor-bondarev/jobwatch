@@ -1,10 +1,10 @@
 # Jobwatch
 
-Один запуск проверяет карьерные страницы из YAML и присылает в Telegram все вакансии, в названиях которых есть хотя бы одно ключевое слово. При следующем запуске совпадения придут снова.
+Jobwatch scans the career pages listed in a YAML file and sends a Telegram digest of jobs whose titles match at least one keyword. Each run includes all current matches, even if they appeared in a previous digest.
 
-## Запуск
+## Getting started
 
-Из корня репозитория с Python 3.11 или новее:
+Run these commands from the repository root with Python 3.11 or later:
 
 ```sh
 python3 -m venv .venv
@@ -14,13 +14,21 @@ cp jobwatch.yml jobwatch.local.yml
 .venv/bin/jobwatch scan --dry-run
 ```
 
-По умолчанию команда читает `jobwatch.local.yml` из текущей директории, а при его отсутствии — `jobwatch.yml`. Опция `--config` всегда выбирает указанный файл целиком.
+The scanner looks for `jobwatch.local.yml` in the current directory and falls back to `jobwatch.yml`. Use `--config` to select a different file. The selected file supplies the entire configuration.
 
-В локальном конфиге укажи компании и ключевые слова. В примере — Linear и QA-вакансии. Для проверки на более широком запросе добавь `Engineer`. Регистр букв не важен, поиск учитывает границы слов. Если нужен конкретный элемент на странице, укажи у компании CSS-селектор `title_selector`. При его отсутствии сканер проверяет ссылки, заголовки и кнопки на загруженной странице. Сканер переходит по ссылке на полный список, нажимает `Load more` и обходит страницы с кнопкой `Next` или ссылкой `rel="next"`. Он собирает совпадения на каждом шаге. Для списка внутри iframe укажи URL самого списка.
+### Finding jobs
 
-Для доставки можно вписать токен в `telegram.bot_token` в локальном конфиге. Поле `telegram.bot_token_env` принимает имя переменной окружения. Также можно указать токен бота в переменной окружения `TELEGRAM_BOT_TOKEN` и ID чата в `TELEGRAM_CHAT_ID` или поле YAML `telegram.chat_id`. Открой чат с ботом и нажми Start. Запусти ту же команду без `--dry-run`. Добавь `--debug`, чтобы получить PNG списка и каждой доступной по ссылке подходящей вакансии. Для вакансии без отдельной страницы дайджест содержит точное название и ссылку на список. Если сайт недоступен, остальные компании обрабатываются, а команда завершится с кодом 1.
+Set the companies and keywords in your local configuration. The example searches Linear for QA roles. Add `Engineer` to try a broader search. Keywords are case-insensitive and match at word boundaries.
 
-Для ежедневного запуска поставь команду в cron с абсолютными путями к программе и конфигу. Токен и ID чата должны быть доступны процессу cron.
+By default, the scanner checks links, headings, and buttons. To target a specific job title element, set the company's `title_selector` to a CSS selector. The scanner follows links to the full job list, clicks `Load more`, and follows `Next` buttons or `rel="next"` links, collecting matches at each step. For a job list embedded in an iframe, use the iframe URL.
+
+### Sending results to Telegram
+
+Set the bot token in the `TELEGRAM_BOT_TOKEN` environment variable or in `telegram.bot_token` in your local configuration. To use a different environment variable, put its name in `telegram.bot_token_env`. Set the chat ID in `TELEGRAM_CHAT_ID` or in `telegram.chat_id`.
+
+Open a chat with the bot, press **Start**, and run the scan again without `--dry-run`. Add `--debug` to receive PNG screenshots of the job list and each matching job that has its own page. For jobs without a separate page, the digest includes the exact title and a link to the list. If a site is unavailable, the scanner continues with the remaining companies and exits with status 1.
+
+To run the scan daily, add the command to cron using absolute paths to the executable and configuration file. Make sure the cron process has access to the bot token and chat ID.
 
 ## Docker
 
@@ -30,9 +38,9 @@ docker run --rm -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID \
   -v "$PWD/jobwatch.local.yml:/app/jobwatch.yml:ro" jobwatch
 ```
 
-Флаги сканера можно добавить после имени образа. В Claude Code при открытом проекте команда `/jobwatch` запускает тот же локальный CLI.
+Pass scanner flags after the image name. With the project open in Claude Code, `/jobwatch` runs the same local CLI.
 
-## Проверка
+## Running the tests
 
 ```sh
 .venv/bin/python -m unittest discover -s tests
