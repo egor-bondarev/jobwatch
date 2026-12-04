@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+jobwatch.local.yml
+.vscode/
+.env
+.env.*
+!.env.example
+.playwright-mcp/
+test-results/
+playwright-report/
+.DS_Store

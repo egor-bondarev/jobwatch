@@ -1,0 +1,244 @@
+import argparse
+import os
+import re
+import sys
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urldefrag, urljoin, urlsplit
+
+import requests
+import yaml
+from playwright.sync_api import Error as BrowserError, sync_playwright
+
+
+def web_url(value):
+    return isinstance(value, str) and urlsplit(value).scheme in {"http", "https"} and bool(urlsplit(value).hostname)
+
+
+def load_config(path=None):
+    if path is None:
+        local = Path("jobwatch.local.yml")
+        path = local if local.is_file() else Path("jobwatch.yml")
+    config = yaml.safe_load(Path(path).read_text())
+    if not isinstance(config, dict):
+        raise ValueError("Expected a YAML mapping")
+    companies = config.get("companies")
+    if not isinstance(companies, list) or not companies:
+        raise ValueError("companies must be a non-empty list")
+    for company in companies:
+        if not isinstance(company, dict) or not isinstance(company.get("name"), str) or not company["name"].strip() or not web_url(company.get("url")):
+            raise ValueError("Each company needs a name and an HTTP(S) URL")
+        if "title_selector" in company and not isinstance(company["title_selector"], str):
+            raise ValueError("title_selector must be a CSS selector")
+    words = config.get("keywords")
+    if not isinstance(words, list) or not words or not all(isinstance(w, str) and w.strip() for w in words):
+        raise ValueError("keywords must be a non-empty list of strings")
+    if not isinstance(config.get("telegram", {}), dict):
+        raise ValueError("telegram must be a mapping")
+    return config
+
+
+DEFAULT_SELECTOR = 'a[href], h1, h2, h3, h4, h5, h6, [role="heading"], button'
+EXTRACT = r"""(elements, skipFilters) => elements.filter(el => {
+    if (!el.getClientRects().length) return false;
+    const button = el.closest('button, [role="button"]');
+    if (!skipFilters || !button) return true;
+    const counted = node => /(?:^|\s)\(?\d+\)?$/.test(node.innerText.trim());
+    if (!counted(button)) return true;
+    return !Array.from(button.parentElement.children).some(sibling =>
+        sibling !== button && sibling.matches('button, [role="button"]') && counted(sibling)
+    );
+}).map(el => {
+    const heading = el.querySelector('h1,h2,h3,h4,h5,h6,[role=heading]');
+    const labelId = el.getAttribute('aria-labelledby')?.split(' ')[0];
+    const label = labelId && document.getElementById(labelId);
+    const title = (label || heading || el).innerText.trim().split(/\n/)[0].trim();
+    const link = el.closest('a[href]') || el.querySelector('a[href]');
+    return [title, link?.getAttribute('href')?.trim() ? link.href : ''];
+})"""
+
+
+def visit(page, url):
+    response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    if response and response.status == 404 and url.rstrip("/") == "https://www.acronis.com/en/careers/jobs":
+        visit(page, "https://acronis.wd502.myworkdayjobs.com/acronis_careers")
+        page.locator('[data-automation-id="jobTitle"]').first.wait_for()
+        return
+    if response and not response.ok:
+        raise ValueError(f"HTTP {response.status} ({page.url})")
+
+
+MORE = re.compile(
+    r"^\s*(?:(?:show|see|view|browse) all (?:open )?(?:jobs|vacancies|openings|positions)"
+    r"|all jobs(?:\s*\d+)?|(?:load|show) more(?: (?:jobs|vacancies|openings|positions|results))?"
+    r"|next(?: page)?|показать (?:все вакансии|ещ[её])|следующая страница)\s*[›»→]?\s*$", re.I
+)
+
+
+def next_listing_control(page, visited_urls):
+    controls = page.locator('button:visible:not(.slick-arrow), a:visible, [role="button"]:visible:not(.slick-arrow)')
+    candidates = controls.filter(has_text=MORE).or_(
+        page.locator('a[rel~="next"]:visible, [aria-label="Next page" i]:visible, button[aria-label="next" i]:visible:not(.slick-arrow)')
+    )
+    for control in candidates.all():
+        if not control.is_enabled() or control.get_attribute("aria-disabled") == "true":
+            continue
+        href = control.evaluate('el => el.matches("a[href]") ? el.getAttribute("href") : null')
+        target = urldefrag(urljoin(page.url, href)).url if href and not href.startswith("#") else None
+        if target and (not web_url(target) or target in visited_urls):
+            continue
+        return control, target
+    return None
+
+
+def collect(page, company, pattern, capture_section=None):
+    visit(page, company["url"])
+    selector = company.get("title_selector")
+    elements = page.locator(selector or DEFAULT_SELECTOR)
+    seen = set()
+    listings = set()
+    matches = {}
+    while True:
+        try:
+            page.wait_for_load_state("networkidle", timeout=5000)
+        except BrowserError:
+            pass
+        if company.get("title_selector") and not elements.count() and not next_listing_control(page, listings | {urldefrag(page.url).url}):
+            elements.first.wait_for(state="visible", timeout=15000)
+        consent = page.locator('[role="dialog"][data-ui="cookie-consent"]:visible')
+        if consent.count():
+            consent.get_by_role("button", name="Decline all", exact=True).click()
+            consent.wait_for(state="hidden")
+
+        # Movavi links each department summary to a separate panel via aria-details.
+        sections = page.locator('section[data-section="Accordion"]').filter(
+            has=page.locator('a[href*="/vacancies/"]')
+        ).locator("details > summary:has([aria-details])")
+        rows = elements.evaluate_all(EXTRACT, not selector)
+        for section in sections.all():
+            panel_id = section.locator("[aria-details]").get_attribute("aria-details")
+            if not panel_id:
+                continue
+            if not section.evaluate("el => el.parentElement.open"):
+                section.click(timeout=10000)
+            panel = page.locator(f'[id="{panel_id}"]')
+            panel.wait_for(state="visible")
+            rows.extend(panel.locator(company.get("title_selector") or 'a[href*="/vacancies/"]').evaluate_all(EXTRACT))
+            if capture_section:
+                capture_section(section.inner_text().strip())
+        listing = page.url
+        state = (listing, tuple(map(tuple, rows)))
+        if state in seen:
+            raise ValueError("Список вакансий зациклился")
+        seen.add(state)
+        listings.add(urldefrag(listing).url)
+        for title, link in rows:
+            if pattern.search(title):
+                direct = web_url(link) and urldefrag(link).url != urldefrag(listing).url
+                matches[title, link if direct else listing] = direct
+
+        action = next_listing_control(page, listings)
+        if action is None:
+            if company.get("title_selector") and not rows:
+                raise ValueError("На странице не найден title_selector")
+            break
+        if len(seen) >= 100:
+            raise ValueError("Превышен лимит в 100 страниц вакансий")
+        control, target = action
+        if target:
+            visit(page, target)
+        else:
+            control.click(timeout=10000)
+            deadline = time.monotonic() + 10
+            while page.url == listing and elements.evaluate_all(EXTRACT, not selector) == rows:
+                if time.monotonic() >= deadline:
+                    raise ValueError("После нажатия список вакансий не изменился")
+                page.wait_for_timeout(150)
+
+    linked_titles = {title for (title, url), direct in matches.items() if direct}
+    return [(title, url, direct) for (title, url), direct in matches.items() if direct or title not in linked_titles]
+
+
+def telegram_call(token, method, data, files=None):
+    try:
+        response = requests.post(f"https://api.telegram.org/bot{token}/{method}", data=data, files=files, timeout=45)
+        if response.ok and response.json().get("ok"):
+            return
+        raise ValueError(f"Telegram {method}: HTTP {response.status_code}")
+    except requests.RequestException:
+        raise ValueError(f"Telegram {method}: request failed") from None
+
+
+def scan(args):
+    config = load_config(args.config)
+    telegram = config.get("telegram", {})
+    token = telegram.get("bot_token") or os.getenv(telegram.get("bot_token_env", "TELEGRAM_BOT_TOKEN"))
+    chat = telegram.get("chat_id") or os.getenv("TELEGRAM_CHAT_ID")
+    if not args.dry_run and not (token and chat):
+        raise ValueError("Set the Telegram token and chat ID or pass --dry-run")
+    words = "|".join(re.escape(word.strip()) for word in config["keywords"])
+    pattern = re.compile(rf"(?<!\w)(?:{words})(?!\w)", re.I)
+    entries, pictures = [], []
+    failed = False
+    with TemporaryDirectory() as temp, sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        for company in config["companies"]:
+            name = company["name"]
+            page = browser.new_page()
+            try:
+                def capture(caption):
+                    path = Path(temp) / f"{len(pictures)}.png"
+                    page.screenshot(path=path, full_page=True, timeout=15000)
+                    pictures.append((caption, path))
+
+                section_capture = (lambda section: capture(f"{name} — {section}")) if args.debug else None
+                jobs = collect(page, company, pattern, section_capture)
+                entries.extend(f"{name} — {title}\n{url}" for title, url, _ in jobs)
+                if args.debug:
+                    capture(f"{name} — список вакансий")
+                    for title, url, direct in jobs:
+                        if direct:
+                            try:
+                                visit(page, url)
+                                capture(f"{name} — {title}")
+                            except (BrowserError, ValueError) as exc:
+                                print(f"{name} — {title}: {exc}", file=sys.stderr)
+                                failed = True
+            except (BrowserError, ValueError) as exc:
+                print(f"{name}: {exc}", file=sys.stderr)
+                entries.append(f"{name} — ошибка проверки")
+                failed = True
+            finally:
+                page.close()
+        browser.close()
+        digest = "\n\n".join(entries) or "Подходящих вакансий нет."
+        print(digest)
+        if not args.dry_run:
+            while digest:
+                cut = digest.rfind("\n\n", 0, 4000) if len(digest) > 4000 else len(digest)
+                if cut <= 0:
+                    cut = 4000
+                telegram_call(token, "sendMessage", {"chat_id": chat, "text": digest[:cut], "disable_web_page_preview": True})
+                digest = digest[cut:].lstrip("\n")
+            for caption, path in pictures:
+                with path.open("rb") as image:
+                    telegram_call(token, "sendDocument", {"chat_id": chat, "caption": caption[:1024]}, {"document": image})
+    return int(failed)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="jobwatch")
+    command = parser.add_subparsers(dest="command", required=True).add_parser("scan")
+    command.add_argument("--config", help="Defaults to jobwatch.local.yml if present, otherwise jobwatch.yml")
+    command.add_argument("--debug", action="store_true")
+    command.add_argument("--dry-run", action="store_true", help="Print digest without sending Telegram messages")
+    try:
+        return scan(parser.parse_args())
+    except (ValueError, OSError, BrowserError, yaml.YAMLError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
