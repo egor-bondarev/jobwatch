@@ -2,4 +2,5 @@
 !Dockerfile
 !pyproject.toml
 !jobwatch.py
+!jobwatch_admin.py
 !jobwatch.yml

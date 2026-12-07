@@ -4,7 +4,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 WORKDIR /app
-COPY pyproject.toml jobwatch.py ./
+COPY pyproject.toml jobwatch.py jobwatch_admin.py ./
 # Playwright's bundled Node driver needs libatomic, which slim images lack.
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
     && pip install --no-cache-dir . \
@@ -15,7 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
 COPY jobwatch.yml .
 USER 65534:65534
 VOLUME /data
-ENTRYPOINT ["jobwatch", "scan", "--db", "/data/jobwatch.db", "--recipes", "/data/recipes"]
+EXPOSE 8090
+# The admin serves the settings page and starts each scheduled scan as a child process.
+ENTRYPOINT ["jobwatch", "serve", "--db", "/data/jobwatch.db", "--recipes", "/data/recipes", "--host", "0.0.0.0", "--port", "8090"]
 
 # Image for `jobwatch recipe`: adds Node, Claude Code and the Playwright MCP server. Build it with --target agent.
 FROM scanner AS agent
@@ -30,5 +32,5 @@ ENV JOBWATCH_PLAYWRIGHT_MCP="playwright-mcp --no-sandbox"
 USER 65534:65534
 ENTRYPOINT ["jobwatch", "recipe", "--recipes", "/data/recipes"]
 
-# The default image is the scanner, which needs no Claude account.
+# The default image is the admin and scanner, which needs no Claude account.
 FROM scanner
