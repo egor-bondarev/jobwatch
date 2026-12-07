@@ -39,8 +39,13 @@ jobs:
           trap 'docker logout ghcr.io >/dev/null' EXIT
           docker tag jobwatch:release "$image:sha-$GITHUB_SHA"
           docker push "$image:sha-$GITHUB_SHA"
-          ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image:sha-$GITHUB_SHA")
-          [[ "$ref" == "$image@"* && "${ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # Ask the registry: with the containerd image store the push yields an index that RepoDigests may not list.
+          digest=$(docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected registry digest for $image:sha-$GITHUB_SHA: $digest"
+            exit 1
+          fi
+          ref="$image@$digest"
           jq -n --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg image "$ref" \
             --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             '{version:1,repository:$repo,revision:$sha,run_id:$run,run_attempt:$attempt,images:{scanner:$image}}' > "$RUNNER_TEMP/release.json"
