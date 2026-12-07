@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
       - name: Build and test the release image
         run: |
-          docker build --platform linux/amd64 -t jobwatch:release .
+          docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" -t jobwatch:release .
           docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python jobwatch:release -m unittest discover -s tests
           docker run --rm --network none --entrypoint python jobwatch:release -c '
           from playwright.sync_api import sync_playwright
