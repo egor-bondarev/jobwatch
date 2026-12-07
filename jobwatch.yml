@@ -1,8 +1,12 @@
 companies:
   - name: Linear
+    # Ashby, Greenhouse, Lever and Workday boards are read through their APIs.
     url: https://jobs.ashbyhq.com/linear
-    # Optional CSS selector for the job titles; waits for dynamic content.
-    title_selector: a[href] h3
+  # Other sites are scanned in the browser; title_selector is an optional
+  # CSS selector for the job titles that also waits for dynamic content.
+  # - name: Example
+  #   url: https://example.com/careers
+  #   title_selector: a[href] h3
 keywords: [QA, SDET, Quality Assurance, Test Automation]
 telegram:
   bot_token_env: TELEGRAM_BOT_TOKEN

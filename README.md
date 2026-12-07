@@ -20,7 +20,9 @@ The scanner looks for `jobwatch.local.yml` in the current directory and falls ba
 
 Set the companies and keywords in your local configuration. The example searches Linear for QA roles. Add `Engineer` to try a broader search. Keywords are case-insensitive and match at word boundaries.
 
-By default, the scanner checks links, headings, and buttons. To target a specific job title element, set the company's `title_selector` to a CSS selector. The scanner follows links to the full job list, clicks `Load more`, and follows `Next` buttons or `rel="next"` links, collecting matches at each step. For a job list embedded in an iframe, use the iframe URL.
+For job boards hosted on Ashby (`jobs.ashbyhq.com/<company>`), Greenhouse (`boards.greenhouse.io/<company>` or `job-boards.greenhouse.io/<company>`), Lever (`jobs.lever.co/<company>`), or Workday (`<tenant>.wdN.myworkdayjobs.com/<site>`), the scanner reads the board's public API and ignores `title_selector`. If a company's careers page embeds one of these boards, use the board URL.
+
+On other sites, the scanner checks links, headings, and buttons by default. To target a specific job title element, set the company's `title_selector` to a CSS selector. The scanner follows links to the full job list, clicks `Load more`, and follows `Next` buttons or `rel="next"` links, collecting matches at each step. For a job list embedded in an iframe, use the iframe URL.
 
 ### Sending results to Telegram
 

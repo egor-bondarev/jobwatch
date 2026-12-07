@@ -70,14 +70,33 @@ telegram: {chat_id: 123}
             ("QA Three", second, False),
         ])
 
-    def test_acronis_fallback_only_for_missing_listing(self):
+    def test_missing_listing_fails(self):
         page = Mock()
-        page.goto.side_effect = [Mock(status=404, ok=False), Mock(status=200, ok=True)]
-        jobwatch.visit(page, "https://www.acronis.com/en/careers/jobs/")
-        self.assertEqual(page.goto.call_args.args[0], "https://acronis.wd502.myworkdayjobs.com/acronis_careers")
         page.goto.side_effect = [Mock(status=404, ok=False)]
         with self.assertRaisesRegex(ValueError, "404"):
             jobwatch.visit(page, "https://example.test/jobs")
+
+    def test_ats_boards(self):
+        responses = {
+            "https://api.ashbyhq.com/posting-api/job-board/linear": {"jobs": [{"title": "QA", "jobUrl": "https://a/1"}]},
+            "https://boards-api.greenhouse.io/v1/boards/gitlab/jobs": {"jobs": [{"title": "QA", "absolute_url": "https://g/1"}]},
+            "https://api.eu.lever.co/v0/postings/acme?mode=json": [{"text": "QA", "hostedUrl": "https://l/1"}],
+        }
+        pages = [[{"title": f"Job {i}", "externalPath": f"/job/{i}"} for i in range(20)], [{"title": "QA", "externalPath": "/job/qa"}]]
+        get = lambda url, **_: Mock(json=lambda: responses[url])
+        post = lambda url, json, **_: Mock(json=lambda: {"total": 21, "jobPostings": pages[json["offset"] // 20]})
+        with patch.object(jobwatch.requests, "get", side_effect=get), patch.object(jobwatch.requests, "post", side_effect=post) as sent:
+            self.assertEqual(jobwatch.ats_jobs("https://jobs.ashbyhq.com/linear"), [("QA", "https://a/1")])
+            self.assertEqual(jobwatch.ats_jobs("https://job-boards.greenhouse.io/gitlab"), [("QA", "https://g/1")])
+            self.assertEqual(jobwatch.ats_jobs("https://jobs.eu.lever.co/acme"), [("QA", "https://l/1")])
+            workday = jobwatch.ats_jobs("https://acme.wd5.myworkdayjobs.com/en-US/careers")
+            self.assertEqual(len(workday), 21)
+            self.assertEqual(workday[-1], ("QA", "https://acme.wd5.myworkdayjobs.com/careers/job/qa"))
+            self.assertEqual(sent.call_args.args[0], "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/careers/jobs")
+        self.assertIsNone(jobwatch.ats_jobs("https://example.test/jobs"))
+        with patch.object(jobwatch.requests, "get", return_value=Mock(json=lambda: {"wrong": []})):
+            with self.assertRaisesRegex(ValueError, "Unexpected ATS"):
+                jobwatch.ats_jobs("https://jobs.ashbyhq.com/linear")
 
     def test_counted_all_jobs_link(self):
         self.assertRegex("All jobs\n44", jobwatch.MORE)

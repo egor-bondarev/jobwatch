@@ -59,12 +59,51 @@ EXTRACT = r"""(elements, skipFilters) => elements.filter(el => {
 })"""
 
 
+def get_json(url, payload=None):
+    try:
+        response = requests.post(url, json=payload, timeout=30) if payload is not None else requests.get(url, timeout=30)
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError):
+        raise ValueError(f"ATS API request failed ({url})") from None
+
+
+def ats_jobs(url):
+    """Return (title, link) pairs from a known ATS job board API, or None for any other site."""
+    parts = urlsplit(url)
+    host, path = parts.hostname, [p for p in parts.path.split("/") if p]
+    if not path:
+        return None
+    slug = path[0]
+    try:
+        if host == "jobs.ashbyhq.com":
+            data = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
+            return [(job["title"], job["jobUrl"]) for job in data["jobs"]]
+        if host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+            data = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs")
+            return [(job["title"], job["absolute_url"]) for job in data["jobs"]]
+        if host in {"jobs.lever.co", "jobs.eu.lever.co"}:
+            data = get_json(f"https://{host.replace('jobs.', 'api.', 1)}/v0/postings/{slug}?mode=json")
+            return [(job["text"], job["hostedUrl"]) for job in data]
+        if host.endswith(".myworkdayjobs.com"):
+            # Board URLs look like /<site> or /<locale>/<site>, e.g. /en-US/acronis_careers.
+            site = path[1] if re.fullmatch(r"[a-z]{2}-[A-Z]{2}", slug) and len(path) > 1 else slug
+            api = f"https://{host}/wday/cxs/{host.split('.')[0]}/{site}/jobs"
+            jobs = []
+            while len(jobs) < 2000:
+                data = get_json(api, {"limit": 20, "offset": len(jobs), "searchText": "", "appliedFacets": {}})
+                postings = data.get("jobPostings") or []
+                jobs += [(job["title"], f"https://{host}/{site}{job['externalPath']}") for job in postings]
+                if len(postings) < 20:
+                    break
+            return jobs
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Unexpected ATS API response: missing {exc}") from None
+    return None
+
+
 def visit(page, url):
     response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    if response and response.status == 404 and url.rstrip("/") == "https://www.acronis.com/en/careers/jobs":
-        visit(page, "https://acronis.wd502.myworkdayjobs.com/acronis_careers")
-        page.locator('[data-automation-id="jobTitle"]').first.wait_for()
-        return
     if response and not response.ok:
         raise ValueError(f"HTTP {response.status} ({page.url})")
 
@@ -92,7 +131,7 @@ def next_listing_control(page, visited_urls):
     return None
 
 
-def collect(page, company, pattern, capture_section=None):
+def collect(page, company, pattern):
     visit(page, company["url"])
     selector = company.get("title_selector")
     elements = page.locator(selector or DEFAULT_SELECTOR)
@@ -110,23 +149,7 @@ def collect(page, company, pattern, capture_section=None):
         if consent.count():
             consent.get_by_role("button", name="Decline all", exact=True).click()
             consent.wait_for(state="hidden")
-
-        # Movavi links each department summary to a separate panel via aria-details.
-        sections = page.locator('section[data-section="Accordion"]').filter(
-            has=page.locator('a[href*="/vacancies/"]')
-        ).locator("details > summary:has([aria-details])")
         rows = elements.evaluate_all(EXTRACT, not selector)
-        for section in sections.all():
-            panel_id = section.locator("[aria-details]").get_attribute("aria-details")
-            if not panel_id:
-                continue
-            if not section.evaluate("el => el.parentElement.open"):
-                section.click(timeout=10000)
-            panel = page.locator(f'[id="{panel_id}"]')
-            panel.wait_for(state="visible")
-            rows.extend(panel.locator(company.get("title_selector") or 'a[href*="/vacancies/"]').evaluate_all(EXTRACT))
-            if capture_section:
-                capture_section(section.inner_text().strip())
         listing = page.url
         state = (listing, tuple(map(tuple, rows)))
         if state in seen:
@@ -192,11 +215,15 @@ def scan(args):
                     page.screenshot(path=path, full_page=True, timeout=15000)
                     pictures.append((caption, path))
 
-                section_capture = (lambda section: capture(f"{name} — {section}")) if args.debug else None
-                jobs = collect(page, company, pattern, section_capture)
+                board = ats_jobs(company["url"])
+                if board is None:
+                    jobs = collect(page, company, pattern)
+                else:
+                    jobs = [(title, url, True) for title, url in board if pattern.search(title)]
                 entries.extend(f"{name} — {title}\n{url}" for title, url, _ in jobs)
                 if args.debug:
-                    capture(f"{name} — список вакансий")
+                    if board is None:
+                        capture(f"{name} — список вакансий")
                     for title, url, direct in jobs:
                         if direct:
                             try:
