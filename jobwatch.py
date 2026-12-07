@@ -67,6 +67,8 @@ SCHEMA = [
     CREATE TABLE jobs (company TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
         first_run INTEGER NOT NULL REFERENCES runs(id), last_run INTEGER NOT NULL REFERENCES runs(id),
         PRIMARY KEY (company, title, url));""",
+    # verified: the job list was confirmed by an API, a recipe, a title_selector or JSON jobs, not only by guessing.
+    "ALTER TABLE checks ADD COLUMN verified INTEGER;",
 ]
 
 
@@ -251,7 +253,7 @@ def collect(page, company, pattern):
             matches[title, link or listing] = bool(link)
     linked_titles = {title for (title, url), direct in matches.items() if direct}
     jobs = [(title, url, direct) for (title, url), direct in matches.items() if direct or title not in linked_titles]
-    return jobs, len(found)
+    return jobs, len(found), bool(captured or selector)
 
 
 RECIPE_STEPS = ("click_each", "click_until_gone", "scroll_to_end")
@@ -367,6 +369,7 @@ def scan(args):
 
                 board = ats_jobs(company["url"])
                 recipe = None if board is not None else load_recipe(args.recipes, name)
+                verified = True
                 if board is not None:
                     source, found = "ats", len(board)
                     jobs = [(title, url, True) for title, url in board if pattern.search(title)]
@@ -375,11 +378,18 @@ def scan(args):
                     if expected is not None and found != expected:
                         entries.append(f"{name} — рецепт собрал {found} позиций из {expected}")
                 else:
-                    source, (jobs, found) = "dom", collect(page, company, pattern)
+                    source, (jobs, found, verified) = "dom", collect(page, company, pattern)
+                last = db.execute(
+                    "SELECT error IS NOT NULL, verified = 0 FROM checks WHERE company = ? ORDER BY run_id DESC LIMIT 1", (name,)
+                ).fetchone()
+                if not verified and not (last and last[1]):
+                    entries.append(f"{name} — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт")
+                elif verified and last and any(last):
+                    entries.append(f"{name} — источник снова работает")
                 previous = db.execute(
                     "SELECT found FROM checks WHERE company = ? AND error IS NULL ORDER BY run_id DESC LIMIT 1", (name,)
                 ).fetchone()
-                db.execute("INSERT INTO checks (run_id, company, source, found) VALUES (?, ?, ?, ?)", (run, name, source, found))
+                db.execute("INSERT INTO checks (run_id, company, source, found, verified) VALUES (?, ?, ?, ?, ?)", (run, name, source, found, verified))
                 # shortcut: a fixed 50% threshold, per-source baselines if it proves noisy
                 if previous and found < previous[0] / 2:
                     entries.append(f"{name} — проверьте источник: было {previous[0]} позиций, стало {found}")

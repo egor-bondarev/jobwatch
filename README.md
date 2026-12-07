@@ -48,7 +48,7 @@ Open a chat with the bot, press **Start**, and run the scan again without `--dry
 
 ### Tracking changes
 
-The scanner keeps its state in `jobwatch.db`, an SQLite file in the current directory that is created on the first run. Use `--db` to choose a different file. The digest marks jobs that no earlier digest included with 🆕. If a site returns less than half the positions of its previous successful check, the digest warns that the source may need attention. A dry run or a failed delivery saves nothing, so its jobs stay marked as new.
+The scanner keeps its state in `jobwatch.db`, an SQLite file in the current directory that is created on the first run. Use `--db` to choose a different file. The digest marks jobs that no earlier digest included with 🆕. If a site returns less than half the positions of its previous successful check, the digest warns that the source may need attention. The digest also reports when a site's job list cannot be confirmed: no supported job board, recipe, `title_selector`, or JSON job list found it, so the jobs come only from guessing at links and headings. This is reported once, when it starts, and the digest reports again when the site's list is confirmed or its check succeeds after failing. Adding a recipe usually confirms the list. A dry run or a failed delivery saves nothing, so its jobs stay marked as new.
 
 To run the scan daily, add the command to cron using absolute paths to the executable and configuration file. Make sure the cron process has access to the bot token and chat ID.
 

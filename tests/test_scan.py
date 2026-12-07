@@ -34,7 +34,7 @@ telegram: {chat_id: 123}
                 page.screenshot.side_effect = lambda path, **kwargs: path.write_bytes(b"PNG")
                 self.assertEqual(jobwatch.scan(args), 1)
                 digest, listing, detail = send.call_args_list
-                self.assertEqual(digest.args[2]["text"], "Offline — ошибка проверки\n\n🆕 Example — Senior QA\nhttps://example.test/1\n\n🆕 Example — QA Analyst\nhttps://example.test/jobs")
+                self.assertEqual(digest.args[2]["text"], "Offline — ошибка проверки\n\nExample — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт\n\n🆕 Example — Senior QA\nhttps://example.test/1\n\n🆕 Example — QA Analyst\nhttps://example.test/jobs")
                 self.assertEqual([listing.args[1], detail.args[1]], ["sendDocument", "sendDocument"])
 
     def test_full_list_link_load_more_and_next(self):
@@ -64,8 +64,8 @@ telegram: {chat_id: 123}
                 return Mock(), second
             return None
         with patch.object(jobwatch, "next_listing_control", side_effect=action):
-            result, found = jobwatch.collect(page, {"url": start}, re.compile("QA"))
-        self.assertEqual(found, 3)
+            result, found, verified = jobwatch.collect(page, {"url": start}, re.compile("QA"))
+        self.assertEqual((found, verified), (3, False))
         self.assertEqual(result, [
             ("QA One", base + "/one", True), ("QA Two", base + "/two", True),
             ("QA Three", second, False),
@@ -76,10 +76,10 @@ telegram: {chat_id: 123}
             config = Path(tmp) / "config.yml"
             config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
 
-            def run(jobs, found, dry_run=False):
+            def run(jobs, found, dry_run=False, verified=True):
                 args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
                 out = io.StringIO()
-                with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found)), \
+                with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found, verified)), \
                         patch.object(jobwatch, "telegram_call"), patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(out):
                     self.assertEqual(jobwatch.scan(args), 0)
                 return out.getvalue().strip()
@@ -89,6 +89,12 @@ telegram: {chat_id: 123}
             self.assertEqual(run([two], 2, dry_run=True), "Example — проверьте источник: было 10 позиций, стало 2\n\n🆕 Example — QA Two\nhttps://example.test/2")
             self.assertEqual(run([one, two], 9), "Example — QA One\nhttps://example.test/1\n\n🆕 Example — QA Two\nhttps://example.test/2")
             self.assertEqual(run([two], 9), "Example — QA Two\nhttps://example.test/2")
+
+            unverified = "Example — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт"
+            self.assertEqual(run([], 9, verified=False), unverified)
+            self.assertEqual(run([], 9, verified=False), "Подходящих вакансий нет.")
+            self.assertEqual(run([], 9), "Example — источник снова работает")
+            self.assertEqual(run([], 9), "Подходящих вакансий нет.")
 
     def test_json_job_lists(self):
         jobs = lambda data, url: list(jobwatch.json_jobs(data, url))
@@ -114,7 +120,8 @@ telegram: {chat_id: 123}
         ]}
         page.goto.side_effect = lambda *args, **kwargs: page.on.call_args.args[1](response)
         with patch.object(jobwatch, "next_listing_control", return_value=None):
-            jobs, found = jobwatch.collect(page, {"url": page.url}, re.compile("QA"))
+            jobs, found, verified = jobwatch.collect(page, {"url": page.url}, re.compile("QA"))
+        self.assertTrue(verified)
         self.assertEqual(jobs, [
             ("QA One", "https://company.test/1", True), ("QA Two", "https://company.test/2", True),
             ("QA Three", "https://company.test/jobs", False),
