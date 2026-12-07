@@ -25,7 +25,10 @@ def load_config(path=None):
     if path is None:
         local = Path("jobwatch.local.yml")
         path = local if local.is_file() else Path("jobwatch.yml")
-    config = yaml.safe_load(Path(path).read_text())
+    return check_config(yaml.safe_load(Path(path).read_text()))
+
+
+def check_config(config):
     if not isinstance(config, dict):
         raise ValueError("Expected a YAML mapping")
     companies = config.get("companies")
@@ -72,6 +75,8 @@ SCHEMA = [
         PRIMARY KEY (company, title, url));""",
     # verified: the job list was confirmed by an API, a recipe, a title_selector or JSON jobs, not only by guessing.
     "ALTER TABLE checks ADD COLUMN verified INTEGER;",
+    # The admin's settings: the configuration plus its schedule, as one JSON document.
+    "CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK (id = 1), config TEXT NOT NULL, saved_at TEXT NOT NULL);",
 ]
 
 
@@ -576,8 +581,16 @@ def main():
     command.add_argument("--recipes", default="recipes", help="Directory of per-company recipe files (default: recipes)")
     command.add_argument("--debug", action="store_true")
     command.add_argument("--dry-run", action="store_true", help="Print digest without sending Telegram messages")
+    admin = commands.add_parser("serve", help="Run the web admin and the scan schedule")
+    admin.add_argument("--db", default="jobwatch.db", help="SQLite state file, created on first run (default: jobwatch.db)")
+    admin.add_argument("--recipes", default="recipes", help="Directory of per-company recipe files (default: recipes)")
+    admin.add_argument("--host", default="127.0.0.1", help="Address to listen on (default: 127.0.0.1)")
+    admin.add_argument("--port", type=int, default=8090, help="Port to listen on (default: 8090)")
     try:
         args = parser.parse_args()
+        if args.command == "serve":
+            import jobwatch_admin
+            return jobwatch_admin.serve(args)
         return make_recipe(args) if args.command == "recipe" else scan(args)
     except (ValueError, OSError, BrowserError, yaml.YAMLError, sqlite3.Error) as exc:
         print(exc, file=sys.stderr)

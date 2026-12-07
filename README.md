@@ -60,19 +60,38 @@ Open a chat with the bot, press **Start**, and run the scan again without `--dry
 
 The scanner keeps its state in `jobwatch.db`, an SQLite file in the current directory that is created on the first run. Use `--db` to choose a different file. The digest marks jobs that no earlier digest included with 🆕. If a site returns less than half the positions of its previous successful check, the digest warns that the source may need attention. The digest also reports when a site's job list cannot be confirmed: no supported job board, recipe, `title_selector`, or JSON job list found it, so the jobs come only from guessing at links and headings. This is reported once, when it starts, and the digest reports again when the site's list is confirmed or its check succeeds after failing. Adding a recipe usually confirms the list. A dry run or a failed delivery saves nothing, so its jobs stay marked as new.
 
-To run the scan daily, add the command to cron using absolute paths to the executable and configuration file. Make sure the cron process has access to the bot token and chat ID.
+To scan on a schedule, run the web admin described below, or add the command to cron using absolute paths to the executable and configuration file. Make sure the cron process has access to the bot token and chat ID.
+
+## Web admin
+
+`jobwatch serve` runs a settings page and the scan schedule in one process. The page sets the companies, keywords, Telegram chat ID, and the days and times to scan, starts a scan on request, and opens the results of the last scan on a separate page, failures first. Each scan runs `jobwatch scan` as a child process, so Chromium runs only while a scan does. The settings are stored in the state database, next to the scan history.
+
+```sh
+JOBWATCH_ADMIN_PASSWORD=... TELEGRAM_BOT_TOKEN=... .venv/bin/jobwatch serve
+```
+
+The page listens on `127.0.0.1:8090` by default; use `--host` and `--port` to change that. It asks for the password in `JOBWATCH_ADMIN_PASSWORD` (any user name) and does not start without one. It does not use HTTPS, so expose it only on a network you trust. The bot token is read from `TELEGRAM_BOT_TOKEN` and is never stored or shown on the page. To start from an existing configuration, paste the YAML file under **Импорт из YAML**; a `bot_token` in it is ignored.
+
+Scan times use the local time zone of the process, set by `TZ` in a container. If the admin was not running at a scheduled time, it scans once when it starts again. `/healthz` answers without a password.
+
+The page is built for a desktop browser in a light theme. Adding and deleting keyword and company rows needs JavaScript; nothing changes until you save.
 
 ## Docker
 
 ```sh
 docker build -t jobwatch .
-docker run --rm -i -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID -v jobwatch-data:/data \
-  jobwatch --config /dev/stdin --dry-run < jobwatch.local.yml
+docker run -d --name jobwatch -p 8090:8090 -e TZ=Asia/Tashkent \
+  -e JOBWATCH_ADMIN_PASSWORD -e TELEGRAM_BOT_TOKEN -v jobwatch-data:/data jobwatch
 ```
 
-Each container runs one scan and exits. Remove `--dry-run` to send the digest. The shell reads the local configuration and passes it on stdin, so a private file can remain readable only by its owner. The container runs Python and Chromium and requires no Claude account.
+The default image runs the web admin on port 8090. It runs Python and Chromium and requires no Claude account. The settings and the state are kept in `/data/jobwatch.db` on the `jobwatch-data` volume. Recipes are read from `/data/recipes`.
 
-The state is kept in `/data/jobwatch.db` on the `jobwatch-data` volume, so later runs know which jobs are new. Without the volume, each run starts with empty state. Recipes are read from `/data/recipes` on the same volume. To keep the configuration in the volume as well, copy it to `/data/jobwatch.yml` and pass `--config /data/jobwatch.yml` without stdin. Keep the bot token in the environment, not in that file.
+To run one scan from a file instead, override the entry point:
+
+```sh
+docker run --rm -i -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID -v jobwatch-data:/data --entrypoint jobwatch \
+  jobwatch scan --db /data/jobwatch.db --recipes /data/recipes --config /dev/stdin --dry-run < jobwatch.local.yml
+```
 
 To write recipes in Docker, build the `agent` image. It adds Node.js, Claude Code, and the Playwright MCP server to the scanner. Create a token with `claude setup-token` and pass it in `CLAUDE_CODE_OAUTH_TOKEN`, or pass an API key in `ANTHROPIC_API_KEY`:
 
@@ -86,7 +105,7 @@ The recipe is saved in `/data/recipes`, where the scanner reads it. The default 
 
 Pushes to `main` test the Linux/amd64 image and publish it to GHCR with a release manifest. Publishing a release and selecting it for deployment on Acer are separate operations.
 
-Pass scanner flags after the image name. With the project open in Claude Code, `/jobwatch` runs the same local CLI.
+With the project open in Claude Code, `/jobwatch` runs the same local CLI.
 
 ## Running the tests
 
