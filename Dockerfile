@@ -15,4 +15,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
 COPY jobwatch.yml .
 USER 65534:65534
 VOLUME /data
-ENTRYPOINT ["jobwatch", "scan", "--db", "/data/jobwatch.db"]
+ENTRYPOINT ["jobwatch", "scan", "--db", "/data/jobwatch.db", "--recipes", "/data/recipes"]

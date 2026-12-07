@@ -20,7 +20,7 @@ class ScanTest(unittest.TestCase):
 keywords: [QA]
 telegram: {chat_id: 123}
 """)
-            args = argparse.Namespace(config=config, dry_run=False, debug=True, db=Path(tmp) / "state.db")
+            args = argparse.Namespace(config=config, dry_run=False, debug=True, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
             with patch.object(jobwatch, "sync_playwright") as driver, patch.object(jobwatch, "telegram_call") as send, patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 page = driver.return_value.__enter__.return_value.chromium.launch.return_value.new_page.return_value
                 page.locator.return_value.filter.return_value.count.return_value = 0
@@ -77,7 +77,7 @@ telegram: {chat_id: 123}
             config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
 
             def run(jobs, found, dry_run=False):
-                args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, db=Path(tmp) / "state.db")
+                args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
                 out = io.StringIO()
                 with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found)), \
                         patch.object(jobwatch, "telegram_call"), patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(out):
@@ -120,6 +120,46 @@ telegram: {chat_id: 123}
             ("QA Three", "https://company.test/jobs", False),
         ])
         self.assertEqual(found, 4)
+
+    def test_recipe_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(jobwatch.load_recipe(tmp, "Acme Corp"))
+            Path(tmp, "acme-corp.yml").write_text("titles: .job\nsteps:\n  - click_each: '[role=tab]'\n")
+            self.assertEqual(jobwatch.load_recipe(tmp, "Acme Corp")["steps"], [{"click_each": "[role=tab]"}])
+            for bad in ["steps: []", "titles: .job\nsteps:\n  - evaluate: alert(1)", "titles: .job\nexpect_count: 5", "titles: [.job"]:
+                Path(tmp, "acme-corp.yml").write_text(bad)
+                with self.assertRaises(ValueError):
+                    jobwatch.load_recipe(tmp, "Acme Corp")
+
+    def test_recipe_opens_tabs_sections_and_load_more(self):
+        html = """<p id="total">Open positions: 6</p>
+<button role="tab" onclick="show('a')">Engineering</button><button role="tab" onclick="show('b')">Support</button>
+<div id="panel"></div>
+<details><summary>Operations</summary><a class="job" href="/3">QA Three</a></details>
+<div id="list"></div><button id="more" onclick="more()">Load more</button>
+<script>
+const tabs = {a: '<a class="job" href="/1">QA One</a><a class="job" href="/5">Designer</a>', b: '<span class="job">QA Two</span>'};
+function show(tab) { document.getElementById('panel').innerHTML = tabs[tab]; }
+let page = 0;
+function more() {
+  document.getElementById('list').insertAdjacentHTML('beforeend', ['<a class="job" href="/4">QA Four</a>', '<a class="job" href="/6">Backend</a>'][page++]);
+  if (page == 2) document.getElementById('more').hidden = true;
+}
+</script>"""
+        recipe = {"titles": ".job", "expect_count": "#total", "steps": [
+            {"click_each": "[role=tab]"}, {"click_each": "details > summary"}, {"click_until_gone": "#more"},
+        ]}
+        with jobwatch.sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            page.route("https://jobs.test/**", lambda route: route.fulfill(content_type="text/html", body=html))
+            jobs, found, expected = jobwatch.run_recipe(page, {"url": "https://jobs.test/careers"}, recipe, re.compile("QA"))
+            browser.close()
+        self.assertEqual(sorted(jobs), [
+            ("QA Four", "https://jobs.test/4", True), ("QA One", "https://jobs.test/1", True),
+            ("QA Three", "https://jobs.test/3", True), ("QA Two", "https://jobs.test/careers", False),
+        ])
+        self.assertEqual((found, expected), (6, 6))
 
     def test_missing_listing_fails(self):
         page = Mock()

@@ -24,6 +24,22 @@ For job boards hosted on Ashby (`jobs.ashbyhq.com/<company>`), Greenhouse (`boar
 
 On other sites, the scanner checks links, headings, and buttons by default. To target a specific job title element, set the company's `title_selector` to a CSS selector. The scanner follows links to the full job list, clicks `Load more`, and follows `Next` buttons or `rel="next"` links, collecting matches at each step. For a job list embedded in an iframe, use the iframe URL. The scanner also reads job lists from the JSON responses the page loads, which adds jobs that the page keeps hidden, such as those behind tabs or collapsed sections. A JSON list counts only when its field name, or the request path for generic fields such as `data`, mentions jobs, vacancies, positions, openings, postings, or careers.
 
+### Recipes
+
+When the automatic scan misses jobs on a site, describe how to reveal its full list in a recipe. Save it in the `recipes` directory as the company name in lowercase, with each run of other characters replaced by `-`. For example, `Acme Corp` uses `recipes/acme-corp.yml`. Use `--recipes` to choose a different directory. A company on a supported job board ignores its recipe.
+
+```yaml
+titles: .vacancy-card h3          # the job titles; required
+expect_count: '#vacancies-total'  # optional: an element with the total number of jobs
+steps:                            # optional, run in order
+  - click_each: '[role="tab"]'    # click every match once, such as department tabs
+  - click_each: details > summary # or collapsed sections
+  - click_until_gone: button:has-text("Load more")
+  - scroll_to_end: .vacancy-card  # scroll until no more cards load
+```
+
+Selectors use [Playwright syntax](https://playwright.dev/docs/locators), so CSS and `:has-text()` both work. The scanner collects titles after the page loads and after every click or scroll. If `expect_count` is set and the recipe collects a different number of titles, the digest reports both numbers. A recipe that is invalid or that fails is reported as a failed check for that company.
+
 ### Sending results to Telegram
 
 Set the bot token in the `TELEGRAM_BOT_TOKEN` environment variable or in `telegram.bot_token` in your local configuration. To use a different environment variable, put its name in `telegram.bot_token_env`. Set the chat ID in `TELEGRAM_CHAT_ID` or in `telegram.chat_id`.
@@ -46,7 +62,7 @@ docker run --rm -i -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID -v jobwatch-data:/d
 
 Each container runs one scan and exits. Remove `--dry-run` to send the digest. The shell reads the local configuration and passes it on stdin, so a private file can remain readable only by its owner. The container runs Python and Chromium and requires no Claude account.
 
-The state is kept in `/data/jobwatch.db` on the `jobwatch-data` volume, so later runs know which jobs are new. Without the volume, each run starts with empty state. To keep the configuration in the volume as well, copy it to `/data/jobwatch.yml` and pass `--config /data/jobwatch.yml` without stdin. Keep the bot token in the environment, not in that file.
+The state is kept in `/data/jobwatch.db` on the `jobwatch-data` volume, so later runs know which jobs are new. Without the volume, each run starts with empty state. Recipes are read from `/data/recipes` on the same volume. To keep the configuration in the volume as well, copy it to `/data/jobwatch.yml` and pass `--config /data/jobwatch.yml` without stdin. Keep the bot token in the environment, not in that file.
 
 Pushes to `main` test the Linux/amd64 image and publish it to GHCR with a release manifest. Publishing a release and selecting it for deployment on Acer are separate operations.
 

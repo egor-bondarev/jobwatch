@@ -254,6 +254,84 @@ def collect(page, company, pattern):
     return jobs, len(found)
 
 
+RECIPE_STEPS = ("click_each", "click_until_gone", "scroll_to_end")
+
+
+def load_recipe(directory, name):
+    """Return the recipe in <directory>/<company-slug>.yml, or None when the company has none."""
+    path = Path(directory) / f"{re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')}.yml"
+    if not path.is_file():
+        return None
+    try:
+        recipe = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path}: {exc}") from None
+    if not isinstance(recipe, dict) or not isinstance(recipe.get("titles"), str):
+        raise ValueError(f"{path}: a recipe needs a titles selector")
+    steps = recipe.setdefault("steps", [])
+    if not isinstance(steps, list) or not all(
+        isinstance(step, dict) and len(step) == 1 and next(iter(step)) in RECIPE_STEPS and isinstance(next(iter(step.values())), str)
+        for step in steps
+    ):
+        raise ValueError(f"{path}: each step needs one of {', '.join(RECIPE_STEPS)} and a selector")
+    if not isinstance(recipe.get("expect_count", ""), str):
+        raise ValueError(f"{path}: expect_count must be a selector")
+    return recipe
+
+
+def run_recipe(page, company, recipe, pattern):
+    """Follow a recipe's steps, collecting titles after each one. Returns (jobs, found, expected)."""
+    visit(page, company["url"])
+    titles = page.locator(recipe["titles"])
+    rows = set()
+
+    def gather():
+        try:
+            page.wait_for_load_state("networkidle", timeout=5000)
+        except BrowserError:
+            pass
+        rows.update((title, link) for title, link in titles.evaluate_all(EXTRACT, False) if title)
+
+    gather()
+    expected = None
+    if "expect_count" in recipe:
+        number = re.search(r"\d+", page.locator(recipe["expect_count"]).first.inner_text(timeout=10000))
+        if not number:
+            raise ValueError(f"No number in {recipe['expect_count']}")
+        expected = int(number.group())
+    for step in recipe["steps"]:
+        (action, selector), = step.items()
+        target = page.locator(selector)
+        if action == "click_each":
+            for index in range(target.count()):
+                target.nth(index).click(timeout=10000)
+                gather()
+        elif action == "click_until_gone":
+            for _ in range(100):
+                button = target.filter(visible=True).first
+                if not button.count() or not button.is_enabled() or button.get_attribute("aria-disabled") == "true":
+                    break
+                button.click(timeout=10000)
+                gather()
+            else:
+                raise ValueError(f"{selector} was still shown after 100 clicks")
+        else:  # scroll_to_end
+            for _ in range(100):
+                count = target.count()
+                if count:
+                    target.nth(count - 1).scroll_into_view_if_needed(timeout=10000)
+                gather()
+                if target.count() == count:
+                    break
+    listing = page.url
+    jobs = {}
+    for title, link in sorted(rows):
+        if pattern.search(title):
+            direct = web_url(link) and urldefrag(link).url != urldefrag(listing).url
+            jobs[title, link if direct else listing] = direct
+    return [(title, url, direct) for (title, url), direct in jobs.items()], len(rows), expected
+
+
 def telegram_call(token, method, data, files=None):
     try:
         response = requests.post(f"https://api.telegram.org/bot{token}/{method}", data=data, files=files, timeout=45)
@@ -288,11 +366,16 @@ def scan(args):
                     pictures.append((caption, path))
 
                 board = ats_jobs(company["url"])
-                if board is None:
-                    source, (jobs, found) = "dom", collect(page, company, pattern)
-                else:
+                recipe = None if board is not None else load_recipe(args.recipes, name)
+                if board is not None:
                     source, found = "ats", len(board)
                     jobs = [(title, url, True) for title, url in board if pattern.search(title)]
+                elif recipe is not None:
+                    source, (jobs, found, expected) = "recipe", run_recipe(page, company, recipe, pattern)
+                    if expected is not None and found != expected:
+                        entries.append(f"{name} — рецепт собрал {found} позиций из {expected}")
+                else:
+                    source, (jobs, found) = "dom", collect(page, company, pattern)
                 previous = db.execute(
                     "SELECT found FROM checks WHERE company = ? AND error IS NULL ORDER BY run_id DESC LIMIT 1", (name,)
                 ).fetchone()
@@ -346,6 +429,7 @@ def main():
     command = parser.add_subparsers(dest="command", required=True).add_parser("scan")
     command.add_argument("--config", help="Defaults to jobwatch.local.yml if present, otherwise jobwatch.yml")
     command.add_argument("--db", default="jobwatch.db", help="SQLite state file, created on first run (default: jobwatch.db)")
+    command.add_argument("--recipes", default="recipes", help="Directory of per-company recipe files (default: recipes)")
     command.add_argument("--debug", action="store_true")
     command.add_argument("--dry-run", action="store_true", help="Print digest without sending Telegram messages")
     try:
