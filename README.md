@@ -34,9 +34,13 @@ To run the scan daily, add the command to cron using absolute paths to the execu
 
 ```sh
 docker build -t jobwatch .
-docker run --rm -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID \
-  -v "$PWD/jobwatch.local.yml:/app/jobwatch.yml:ro" jobwatch
+docker run --rm -i -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID \
+  jobwatch --config /dev/stdin --dry-run < jobwatch.local.yml
 ```
+
+Each container runs one scan and exits. Remove `--dry-run` to send the digest. The shell reads the local configuration and passes it on stdin, so a private file can remain readable only by its owner. The container runs Python and Chromium and requires no Claude account.
+
+Pushes to `main` test the Linux/amd64 image and publish it to GHCR with a release manifest. Publishing a release and selecting it for deployment on Acer are separate operations.
 
 Pass scanner flags after the image name. With the project open in Claude Code, `/jobwatch` runs the same local CLI.
 
