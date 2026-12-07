@@ -5,7 +5,9 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY pyproject.toml jobwatch.py ./
-RUN pip install --no-cache-dir . \
+# Playwright's bundled Node driver needs libatomic, which slim images lack.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && pip install --no-cache-dir . \
     && playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
