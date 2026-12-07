@@ -90,6 +90,37 @@ telegram: {chat_id: 123}
             self.assertEqual(run([one, two], 9), "Example — QA One\nhttps://example.test/1\n\n🆕 Example — QA Two\nhttps://example.test/2")
             self.assertEqual(run([two], 9), "Example — QA Two\nhttps://example.test/2")
 
+    def test_json_job_lists(self):
+        jobs = lambda data, url: list(jobwatch.json_jobs(data, url))
+        page = {"pageProps": {"data": {
+            "vacancies": [{"id": 1, "title": "QA", "careers_url": "https://x.test/o/qa", "locations": [{"name": "Remote"}]}],
+            "blogPosts": [{"title": "QA tips", "url": "https://x.test/blog/1"}],
+        }}}
+        self.assertEqual(jobs(page, "https://x.test/_next/data/v1/vacancies.json"), [("QA", "https://x.test/o/qa")])
+        directus = {"data": [{"name": "QA", "slug": "qa", "image_url": "/qa.png"}]}
+        self.assertEqual(jobs(directus, "https://admin.x.test/items/Vacancies"), [("QA", "")])
+        self.assertEqual(jobs(directus, "https://admin.x.test/items/Footer"), [])
+        self.assertEqual(jobs({"data": {"what_to_expect__items": [{"title": "QA"}]}}, "https://admin.x.test/items/Jobs_Home"), [])
+        self.assertEqual(jobs({"jobs": [{"title": "QA", "absolute_url": "/jobs/1"}]}, "https://x.test/api/jobs/"), [("QA", "https://x.test/jobs/1")])
+
+    def test_json_jobs_fill_in_what_the_page_hides(self):
+        page = Mock()
+        page.url = "https://company.test/jobs"
+        page.locator.return_value.count.return_value = 0
+        page.locator.return_value.evaluate_all.return_value = [["QA One", "https://company.test/1"]]
+        response = Mock(headers={"content-type": "application/json"}, url="https://company.test/api/jobs")
+        response.json.return_value = {"jobs": [
+            {"title": "QA One", "url": "/1?ref=api"}, {"title": "QA Two", "url": "/2"}, {"title": "QA Three"}, {"title": "Designer"},
+        ]}
+        page.goto.side_effect = lambda *args, **kwargs: page.on.call_args.args[1](response)
+        with patch.object(jobwatch, "next_listing_control", return_value=None):
+            jobs, found = jobwatch.collect(page, {"url": page.url}, re.compile("QA"))
+        self.assertEqual(jobs, [
+            ("QA One", "https://company.test/1", True), ("QA Two", "https://company.test/2", True),
+            ("QA Three", "https://company.test/jobs", False),
+        ])
+        self.assertEqual(found, 4)
+
     def test_missing_listing_fails(self):
         page = Mock()
         page.goto.side_effect = [Mock(status=404, ok=False)]

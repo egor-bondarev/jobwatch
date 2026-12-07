@@ -151,7 +151,48 @@ def next_listing_control(page, visited_urls):
     return None
 
 
+JOB_WORD = re.compile(r"job|vacanc|position|opening|posting|career|requisition", re.I)
+GENERIC_KEYS = {"$", "data", "items", "results", "result", "records", "hits", "nodes", "content", "list", "rows"}
+TITLE_KEYS = ("title", "name", "text", "position", "jobTitle", "job_title")
+LINK_KEY = re.compile(r"url|link|href", re.I)
+MEDIA_KEY = re.compile(r"image|logo|avatar|icon|photo|video|picture", re.I)
+
+
+def json_jobs(node, source_url, key="$"):
+    """Yield (title, link) from arrays of objects in a JSON response that look like a job list.
+
+    An array counts when its own key names jobs, or when its key is generic and the request path names jobs;
+    this skips blog posts and other lists that share the page.
+    """
+    if isinstance(node, dict):
+        for name, value in node.items():
+            yield from json_jobs(value, source_url, name)
+    elif isinstance(node, list):
+        listed = JOB_WORD.search(key) or (key in GENERIC_KEYS and JOB_WORD.search(urlsplit(source_url).path))
+        for item in node:
+            if not isinstance(item, dict):
+                continue
+            title = next((item[k].strip() for k in TITLE_KEYS if isinstance(item.get(k), str) and item[k].strip()), None)
+            if listed and title:
+                link = next((v for k, v in item.items() if isinstance(v, str) and LINK_KEY.search(k) and not MEDIA_KEY.search(k)), "")
+                link = urljoin(source_url, link) if link else ""
+                yield title, link if web_url(link) else ""
+            else:
+                yield from json_jobs(item, source_url)
+
+
 def collect(page, company, pattern):
+    captured = []
+
+    def capture_json(response):
+        if "json" not in (response.headers.get("content-type") or ""):
+            return
+        try:
+            captured.extend(json_jobs(response.json(), response.url))
+        except (BrowserError, ValueError):
+            pass  # a body that is gone or not JSON simply adds no jobs
+
+    page.on("response", capture_json)
     visit(page, company["url"])
     selector = company.get("title_selector")
     elements = page.locator(selector or DEFAULT_SELECTOR)
@@ -201,6 +242,13 @@ def collect(page, company, pattern):
                     raise ValueError("После нажатия список вакансий не изменился")
                 page.wait_for_timeout(150)
 
+    # JSON lists add the jobs the page did not show; the page's own links win for titles it did show.
+    # shortcut: matched by title, so a second job with the same title only in JSON is dropped; key by id if that bites.
+    found.update(title for title, _ in captured)
+    shown = {title for (title, url), direct in matches.items() if direct}
+    for title, link in captured:
+        if pattern.search(title) and title not in shown:
+            matches[title, link or listing] = bool(link)
     linked_titles = {title for (title, url), direct in matches.items() if direct}
     jobs = [(title, url, direct) for (title, url), direct in matches.items() if direct or title not in linked_titles]
     return jobs, len(found)
