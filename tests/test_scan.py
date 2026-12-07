@@ -1,11 +1,14 @@
 import argparse
 import io
+import json
 import re
 import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import yaml
 
 import jobwatch
 
@@ -20,7 +23,7 @@ class ScanTest(unittest.TestCase):
 keywords: [QA]
 telegram: {chat_id: 123}
 """)
-            args = argparse.Namespace(config=config, dry_run=False, debug=True)
+            args = argparse.Namespace(config=config, dry_run=False, debug=True, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
             with patch.object(jobwatch, "sync_playwright") as driver, patch.object(jobwatch, "telegram_call") as send, patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 page = driver.return_value.__enter__.return_value.chromium.launch.return_value.new_page.return_value
                 page.locator.return_value.filter.return_value.count.return_value = 0
@@ -34,7 +37,7 @@ telegram: {chat_id: 123}
                 page.screenshot.side_effect = lambda path, **kwargs: path.write_bytes(b"PNG")
                 self.assertEqual(jobwatch.scan(args), 1)
                 digest, listing, detail = send.call_args_list
-                self.assertEqual(digest.args[2]["text"], "Offline — ошибка проверки\n\nExample — Senior QA\nhttps://example.test/1\n\nExample — QA Analyst\nhttps://example.test/jobs")
+                self.assertEqual(digest.args[2]["text"], "Offline — ошибка проверки\n\nExample — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт\n\n🆕 Example — Senior QA\nhttps://example.test/1\n\n🆕 Example — QA Analyst\nhttps://example.test/jobs")
                 self.assertEqual([listing.args[1], detail.args[1]], ["sendDocument", "sendDocument"])
 
     def test_full_list_link_load_more_and_next(self):
@@ -64,20 +67,164 @@ telegram: {chat_id: 123}
                 return Mock(), second
             return None
         with patch.object(jobwatch, "next_listing_control", side_effect=action):
-            result = jobwatch.collect(page, {"url": start}, re.compile("QA"))
+            result, found, verified = jobwatch.collect(page, {"url": start}, re.compile("QA"))
+        self.assertEqual((found, verified), (3, False))
         self.assertEqual(result, [
             ("QA One", base + "/one", True), ("QA Two", base + "/two", True),
             ("QA Three", second, False),
         ])
 
-    def test_acronis_fallback_only_for_missing_listing(self):
+    def test_state_marks_new_jobs_and_count_drops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
+
+            def run(jobs, found, dry_run=False, verified=True):
+                args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+                out = io.StringIO()
+                with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found, verified)), \
+                        patch.object(jobwatch, "telegram_call"), patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(out):
+                    self.assertEqual(jobwatch.scan(args), 0)
+                return out.getvalue().strip()
+
+            one, two = ("QA One", "https://example.test/1", True), ("QA Two", "https://example.test/2", True)
+            self.assertEqual(run([one], 10), "🆕 Example — QA One\nhttps://example.test/1")
+            self.assertEqual(run([two], 2, dry_run=True), "Example — проверьте источник: было 10 позиций, стало 2\n\n🆕 Example — QA Two\nhttps://example.test/2")
+            self.assertEqual(run([one, two], 9), "Example — QA One\nhttps://example.test/1\n\n🆕 Example — QA Two\nhttps://example.test/2")
+            self.assertEqual(run([two], 9), "Example — QA Two\nhttps://example.test/2")
+
+            unverified = "Example — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт"
+            self.assertEqual(run([], 9, verified=False), unverified)
+            self.assertEqual(run([], 9, verified=False), "Подходящих вакансий нет.")
+            self.assertEqual(run([], 9), "Example — источник снова работает")
+            self.assertEqual(run([], 9), "Подходящих вакансий нет.")
+
+    def test_json_job_lists(self):
+        jobs = lambda data, url: list(jobwatch.json_jobs(data, url))
+        page = {"pageProps": {"data": {
+            "vacancies": [{"id": 1, "title": "QA", "careers_url": "https://x.test/o/qa", "locations": [{"name": "Remote"}]}],
+            "blogPosts": [{"title": "QA tips", "url": "https://x.test/blog/1"}],
+        }}}
+        self.assertEqual(jobs(page, "https://x.test/_next/data/v1/vacancies.json"), [("QA", "https://x.test/o/qa")])
+        directus = {"data": [{"name": "QA", "slug": "qa", "image_url": "/qa.png"}]}
+        self.assertEqual(jobs(directus, "https://admin.x.test/items/Vacancies"), [("QA", "")])
+        self.assertEqual(jobs(directus, "https://admin.x.test/items/Footer"), [])
+        self.assertEqual(jobs({"data": {"what_to_expect__items": [{"title": "QA"}]}}, "https://admin.x.test/items/Jobs_Home"), [])
+        self.assertEqual(jobs({"jobs": [{"title": "QA", "absolute_url": "/jobs/1"}]}, "https://x.test/api/jobs/"), [("QA", "https://x.test/jobs/1")])
+
+    def test_json_jobs_fill_in_what_the_page_hides(self):
         page = Mock()
-        page.goto.side_effect = [Mock(status=404, ok=False), Mock(status=200, ok=True)]
-        jobwatch.visit(page, "https://www.acronis.com/en/careers/jobs/")
-        self.assertEqual(page.goto.call_args.args[0], "https://acronis.wd502.myworkdayjobs.com/acronis_careers")
+        page.url = "https://company.test/jobs"
+        page.locator.return_value.count.return_value = 0
+        page.locator.return_value.evaluate_all.return_value = [["QA One", "https://company.test/1"]]
+        response = Mock(headers={"content-type": "application/json"}, url="https://company.test/api/jobs")
+        response.json.return_value = {"jobs": [
+            {"title": "QA One", "url": "/1?ref=api"}, {"title": "QA Two", "url": "/2"}, {"title": "QA Three"}, {"title": "Designer"},
+        ]}
+        page.goto.side_effect = lambda *args, **kwargs: page.on.call_args.args[1](response)
+        with patch.object(jobwatch, "next_listing_control", return_value=None):
+            jobs, found, verified = jobwatch.collect(page, {"url": page.url}, re.compile("QA"))
+        self.assertTrue(verified)
+        self.assertEqual(jobs, [
+            ("QA One", "https://company.test/1", True), ("QA Two", "https://company.test/2", True),
+            ("QA Three", "https://company.test/jobs", False),
+        ])
+        self.assertEqual(found, 4)
+
+    def test_recipe_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(jobwatch.load_recipe(tmp, "Acme Corp"))
+            Path(tmp, "acme-corp.yml").write_text("titles: .job\nsteps:\n  - click_each: '[role=tab]'\n")
+            self.assertEqual(jobwatch.load_recipe(tmp, "Acme Corp")["steps"], [{"click_each": "[role=tab]"}])
+            for bad in ["steps: []", "titles: .job\nsteps:\n  - evaluate: alert(1)", "titles: .job\nexpect_count: 5", "titles: [.job"]:
+                Path(tmp, "acme-corp.yml").write_text(bad)
+                with self.assertRaises(ValueError):
+                    jobwatch.load_recipe(tmp, "Acme Corp")
+
+    def test_recipe_opens_tabs_sections_and_load_more(self):
+        html = """<p id="total">Open positions: 6</p>
+<button role="tab" onclick="show('a')">Engineering</button><button role="tab" onclick="show('b')">Support</button>
+<div id="panel"></div>
+<details><summary>Operations</summary><a class="job" href="/3">QA Three</a></details>
+<div id="list"></div><button id="more" onclick="more()">Load more</button>
+<script>
+const tabs = {a: '<a class="job" href="/1">QA One</a><a class="job" href="/5">Designer</a>', b: '<span class="job">QA Two</span>'};
+function show(tab) { document.getElementById('panel').innerHTML = tabs[tab]; }
+let page = 0;
+function more() {
+  document.getElementById('list').insertAdjacentHTML('beforeend', ['<a class="job" href="/4">QA Four</a>', '<a class="job" href="/6">Backend</a>'][page++]);
+  if (page == 2) document.getElementById('more').hidden = true;
+}
+</script>"""
+        recipe = {"titles": ".job", "expect_count": "#total", "steps": [
+            {"click_each": "[role=tab]"}, {"click_each": "details > summary"}, {"click_until_gone": "#more"},
+        ]}
+        with jobwatch.sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            page.route("https://jobs.test/**", lambda route: route.fulfill(content_type="text/html", body=html))
+            jobs, found, expected = jobwatch.run_recipe(page, {"url": "https://jobs.test/careers"}, recipe, re.compile("QA"))
+            browser.close()
+        self.assertEqual(sorted(jobs), [
+            ("QA Four", "https://jobs.test/4", True), ("QA One", "https://jobs.test/1", True),
+            ("QA Three", "https://jobs.test/3", True), ("QA Two", "https://jobs.test/careers", False),
+        ])
+        self.assertEqual((found, expected), (6, 6))
+
+    def test_agent_recipe_is_tested_before_saving(self):
+        answers = [
+            {"titles": ".nothing", "steps": [], "jobs_seen": 2, "notes": "first try"},
+            {"titles": ".job", "steps": [{"action": "click_until_gone", "selector": "#more"}], "jobs_seen": 2, "notes": "Load more."},
+        ]
+        calls = []
+
+        def claude(command, **kwargs):
+            calls.append(command)
+            return Mock(stdout=json.dumps({"is_error": False, "structured_output": answers[len(calls) - 1], "total_cost_usd": 0.1}), stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            config.write_text("companies:\n  - {name: Acme Corp, url: 'https://acme.test/careers'}\nkeywords: [QA]\n")
+            args = argparse.Namespace(config=config, recipes=Path(tmp) / "recipes", company="Acme Corp", attempts=3, budget=1.0)
+            tested = [([], 0, None), ([("QA", "https://acme.test/1", True), ("Designer", "https://acme.test/2", True)], 2, None)]
+            with patch.object(jobwatch.subprocess, "run", side_effect=claude), patch.object(jobwatch, "sync_playwright") as driver, \
+                    patch.object(jobwatch, "run_recipe", side_effect=tested), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                driver.return_value.__enter__.return_value.chromium.executable_path = "/chromium"
+                self.assertEqual(jobwatch.make_recipe(args), 0)
+            saved = yaml.safe_load((Path(tmp) / "recipes" / "acme-corp.yml").read_text())
+        self.assertEqual(saved, {"titles": ".job", "steps": [{"click_until_gone": "#more"}]})
+        first, second = calls
+        self.assertEqual(first[first.index("--tools") + 1], "")
+        self.assertEqual(first[first.index("--allowedTools") + 1], "mcp__playwright")
+        self.assertIn("Testing it failed: it collected no jobs", second[second.index("-p") + 1])
+
+    def test_missing_listing_fails(self):
+        page = Mock()
         page.goto.side_effect = [Mock(status=404, ok=False)]
         with self.assertRaisesRegex(ValueError, "404"):
             jobwatch.visit(page, "https://example.test/jobs")
+
+    def test_ats_boards(self):
+        responses = {
+            "https://api.ashbyhq.com/posting-api/job-board/linear": {"jobs": [{"title": "QA", "jobUrl": "https://a/1"}]},
+            "https://boards-api.greenhouse.io/v1/boards/gitlab/jobs": {"jobs": [{"title": "QA", "absolute_url": "https://g/1"}]},
+            "https://api.eu.lever.co/v0/postings/acme?mode=json": [{"text": "QA", "hostedUrl": "https://l/1"}],
+        }
+        pages = [[{"title": f"Job {i}", "externalPath": f"/job/{i}"} for i in range(20)], [{"title": "QA", "externalPath": "/job/qa"}]]
+        get = lambda url, **_: Mock(json=lambda: responses[url])
+        post = lambda url, json, **_: Mock(json=lambda: {"total": 21, "jobPostings": pages[json["offset"] // 20]})
+        with patch.object(jobwatch.requests, "get", side_effect=get), patch.object(jobwatch.requests, "post", side_effect=post) as sent:
+            self.assertEqual(jobwatch.ats_jobs("https://jobs.ashbyhq.com/linear"), [("QA", "https://a/1")])
+            self.assertEqual(jobwatch.ats_jobs("https://job-boards.greenhouse.io/gitlab"), [("QA", "https://g/1")])
+            self.assertEqual(jobwatch.ats_jobs("https://jobs.eu.lever.co/acme"), [("QA", "https://l/1")])
+            workday = jobwatch.ats_jobs("https://acme.wd5.myworkdayjobs.com/en-US/careers")
+            self.assertEqual(len(workday), 21)
+            self.assertEqual(workday[-1], ("QA", "https://acme.wd5.myworkdayjobs.com/careers/job/qa"))
+            self.assertEqual(sent.call_args.args[0], "https://acme.wd5.myworkdayjobs.com/wday/cxs/acme/careers/jobs")
+        self.assertIsNone(jobwatch.ats_jobs("https://example.test/jobs"))
+        with patch.object(jobwatch.requests, "get", return_value=Mock(json=lambda: {"wrong": []})):
+            with self.assertRaisesRegex(ValueError, "Unexpected ATS"):
+                jobwatch.ats_jobs("https://jobs.ashbyhq.com/linear")
 
     def test_counted_all_jobs_link(self):
         self.assertRegex("All jobs\n44", jobwatch.MORE)

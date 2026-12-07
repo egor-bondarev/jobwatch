@@ -1,0 +1,51 @@
+name: Publish Jobwatch release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and test the release image
+        run: |
+          docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" -t jobwatch:release .
+          docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python jobwatch:release -m unittest discover -s tests
+          docker run --rm --network none --entrypoint python jobwatch:release -c '
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch()
+              page = browser.new_page()
+              page.set_content("<h1>Jobwatch</h1>")
+              assert page.locator("h1").inner_text() == "Jobwatch"
+              browser.close()'
+      - name: Publish the tested image and write the release manifest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker tag jobwatch:release "$image:sha-$GITHUB_SHA"
+          docker push "$image:sha-$GITHUB_SHA"
+          ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image:sha-$GITHUB_SHA")
+          [[ "$ref" == "$image@"* && "${ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -n --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --arg image "$ref" \
+            --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
+            '{version:1,repository:$repo,revision:$sha,run_id:$run,run_attempt:$attempt,images:{scanner:$image}}' > "$RUNNER_TEMP/release.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release.json
+          if-no-files-found: error
+          retention-days: 30
