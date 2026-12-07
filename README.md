@@ -40,6 +40,16 @@ steps:                            # optional, run in order
 
 Selectors use [Playwright syntax](https://playwright.dev/docs/locators), so CSS and `:has-text()` both work. The scanner collects titles after the page loads and after every click or scroll. If `expect_count` is set and the recipe collects a different number of titles, the digest reports both numbers. A recipe that is invalid or that fails is reported as a failed check for that company.
 
+### Writing recipes with Claude Code
+
+If [Claude Code](https://claude.com/claude-code) is installed and signed in, it can write a recipe for you:
+
+```sh
+.venv/bin/jobwatch recipe "Acme Corp"
+```
+
+Claude Code opens the company's page in a headless browser through the [Playwright MCP server](https://github.com/microsoft/playwright-mcp), which `npx` downloads on first use (Node.js 20 or later). It gets the browser tools and no others, so it cannot run commands or edit files. The scanner then tests the proposed recipe. It saves the recipe only if the recipe collects at least one job, matches `expect_count` when set, and finds at least as many jobs as Claude Code counted. Otherwise, the scanner tells Claude Code what went wrong and asks again, up to `--attempts` times (3 by default). Each attempt may spend up to `--budget` US dollars (2 by default). If the company already has a recipe, Claude Code is asked to fix it. Review the saved file before relying on it.
+
 ### Sending results to Telegram
 
 Set the bot token in the `TELEGRAM_BOT_TOKEN` environment variable or in `telegram.bot_token` in your local configuration. To use a different environment variable, put its name in `telegram.bot_token_env`. Set the chat ID in `TELEGRAM_CHAT_ID` or in `telegram.chat_id`.
@@ -63,6 +73,16 @@ docker run --rm -i -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID -v jobwatch-data:/d
 Each container runs one scan and exits. Remove `--dry-run` to send the digest. The shell reads the local configuration and passes it on stdin, so a private file can remain readable only by its owner. The container runs Python and Chromium and requires no Claude account.
 
 The state is kept in `/data/jobwatch.db` on the `jobwatch-data` volume, so later runs know which jobs are new. Without the volume, each run starts with empty state. Recipes are read from `/data/recipes` on the same volume. To keep the configuration in the volume as well, copy it to `/data/jobwatch.yml` and pass `--config /data/jobwatch.yml` without stdin. Keep the bot token in the environment, not in that file.
+
+To write recipes in Docker, build the `agent` image. It adds Node.js, Claude Code, and the Playwright MCP server to the scanner. Create a token with `claude setup-token` and pass it in `CLAUDE_CODE_OAUTH_TOKEN`, or pass an API key in `ANTHROPIC_API_KEY`:
+
+```sh
+docker build --target agent -t jobwatch-agent .
+docker run --rm -i -e CLAUDE_CODE_OAUTH_TOKEN -v jobwatch-data:/data \
+  jobwatch-agent --config /dev/stdin "Acme Corp" < jobwatch.local.yml
+```
+
+The recipe is saved in `/data/recipes`, where the scanner reads it. The default image does not include Claude Code.
 
 Pushes to `main` test the Linux/amd64 image and publish it to GHCR with a release manifest. Publishing a release and selecting it for deployment on Acer are separate operations.
 

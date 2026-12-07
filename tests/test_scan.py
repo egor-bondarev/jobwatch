@@ -1,11 +1,14 @@
 import argparse
 import io
+import json
 import re
 import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+import yaml
 
 import jobwatch
 
@@ -167,6 +170,33 @@ function more() {
             ("QA Three", "https://jobs.test/3", True), ("QA Two", "https://jobs.test/careers", False),
         ])
         self.assertEqual((found, expected), (6, 6))
+
+    def test_agent_recipe_is_tested_before_saving(self):
+        answers = [
+            {"titles": ".nothing", "steps": [], "jobs_seen": 2, "notes": "first try"},
+            {"titles": ".job", "steps": [{"action": "click_until_gone", "selector": "#more"}], "jobs_seen": 2, "notes": "Load more."},
+        ]
+        calls = []
+
+        def claude(command, **kwargs):
+            calls.append(command)
+            return Mock(stdout=json.dumps({"is_error": False, "structured_output": answers[len(calls) - 1], "total_cost_usd": 0.1}), stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            config.write_text("companies:\n  - {name: Acme Corp, url: 'https://acme.test/careers'}\nkeywords: [QA]\n")
+            args = argparse.Namespace(config=config, recipes=Path(tmp) / "recipes", company="Acme Corp", attempts=3, budget=1.0)
+            tested = [([], 0, None), ([("QA", "https://acme.test/1", True), ("Designer", "https://acme.test/2", True)], 2, None)]
+            with patch.object(jobwatch.subprocess, "run", side_effect=claude), patch.object(jobwatch, "sync_playwright") as driver, \
+                    patch.object(jobwatch, "run_recipe", side_effect=tested), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                driver.return_value.__enter__.return_value.chromium.executable_path = "/chromium"
+                self.assertEqual(jobwatch.make_recipe(args), 0)
+            saved = yaml.safe_load((Path(tmp) / "recipes" / "acme-corp.yml").read_text())
+        self.assertEqual(saved, {"titles": ".job", "steps": [{"click_until_gone": "#more"}]})
+        first, second = calls
+        self.assertEqual(first[first.index("--tools") + 1], "")
+        self.assertEqual(first[first.index("--allowedTools") + 1], "mcp__playwright")
+        self.assertIn("Testing it failed: it collected no jobs", second[second.index("-p") + 1])
 
     def test_missing_listing_fails(self):
         page = Mock()

@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm AS scanner
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     HOME=/tmp \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -16,3 +16,19 @@ COPY jobwatch.yml .
 USER 65534:65534
 VOLUME /data
 ENTRYPOINT ["jobwatch", "scan", "--db", "/data/jobwatch.db", "--recipes", "/data/recipes"]
+
+# Image for `jobwatch recipe`: adds Node, Claude Code and the Playwright MCP server. Build it with --target agent.
+FROM scanner AS agent
+USER root
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && npm install -g --no-fund --no-audit @anthropic-ai/claude-code@2.1.337 @playwright/mcp@0.0.86 \
+    && rm -rf /tmp/.npm /tmp/.cache
+# Chromium cannot sandbox itself in the container; the scanner's Playwright also runs it without one.
+ENV JOBWATCH_PLAYWRIGHT_MCP="playwright-mcp --no-sandbox"
+USER 65534:65534
+ENTRYPOINT ["jobwatch", "recipe", "--recipes", "/data/recipes"]
+
+# The default image is the scanner, which needs no Claude account.
+FROM scanner
