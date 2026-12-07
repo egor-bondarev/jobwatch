@@ -1,8 +1,10 @@
 import argparse
 import os
 import re
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urldefrag, urljoin, urlsplit
@@ -57,6 +59,24 @@ EXTRACT = r"""(elements, skipFilters) => elements.filter(el => {
     const link = el.closest('a[href]') || el.querySelector('a[href]');
     return [title, link?.getAttribute('href')?.trim() ? link.href : ''];
 })"""
+
+
+SCHEMA = [
+    """CREATE TABLE runs (id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT, failed INTEGER);
+    CREATE TABLE checks (run_id INTEGER NOT NULL REFERENCES runs(id), company TEXT NOT NULL, source TEXT, found INTEGER, error TEXT);
+    CREATE TABLE jobs (company TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+        first_run INTEGER NOT NULL REFERENCES runs(id), last_run INTEGER NOT NULL REFERENCES runs(id),
+        PRIMARY KEY (company, title, url));""",
+]
+
+
+def open_db(path):
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=WAL")
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    for number, script in enumerate(SCHEMA[version:], version + 1):
+        db.executescript(f"BEGIN; {script} PRAGMA user_version = {number}; COMMIT;")
+    return db
 
 
 def get_json(url, payload=None):
@@ -137,6 +157,7 @@ def collect(page, company, pattern):
     elements = page.locator(selector or DEFAULT_SELECTOR)
     seen = set()
     listings = set()
+    found = set()
     matches = {}
     while True:
         try:
@@ -156,6 +177,7 @@ def collect(page, company, pattern):
             raise ValueError("Список вакансий зациклился")
         seen.add(state)
         listings.add(urldefrag(listing).url)
+        found.update(title for title, _ in rows if title)
         for title, link in rows:
             if pattern.search(title):
                 direct = web_url(link) and urldefrag(link).url != urldefrag(listing).url
@@ -180,7 +202,8 @@ def collect(page, company, pattern):
                 page.wait_for_timeout(150)
 
     linked_titles = {title for (title, url), direct in matches.items() if direct}
-    return [(title, url, direct) for (title, url), direct in matches.items() if direct or title not in linked_titles]
+    jobs = [(title, url, direct) for (title, url), direct in matches.items() if direct or title not in linked_titles]
+    return jobs, len(found)
 
 
 def telegram_call(token, method, data, files=None):
@@ -204,7 +227,8 @@ def scan(args):
     pattern = re.compile(rf"(?<!\w)(?:{words})(?!\w)", re.I)
     entries, pictures = [], []
     failed = False
-    with TemporaryDirectory() as temp, sync_playwright() as playwright:
+    with TemporaryDirectory() as temp, closing(open_db(args.db)) as db, sync_playwright() as playwright:
+        run = db.execute("INSERT INTO runs (started_at) VALUES (datetime('now'))").lastrowid
         browser = playwright.chromium.launch()
         for company in config["companies"]:
             name = company["name"]
@@ -217,10 +241,21 @@ def scan(args):
 
                 board = ats_jobs(company["url"])
                 if board is None:
-                    jobs = collect(page, company, pattern)
+                    source, (jobs, found) = "dom", collect(page, company, pattern)
                 else:
+                    source, found = "ats", len(board)
                     jobs = [(title, url, True) for title, url in board if pattern.search(title)]
-                entries.extend(f"{name} — {title}\n{url}" for title, url, _ in jobs)
+                previous = db.execute(
+                    "SELECT found FROM checks WHERE company = ? AND error IS NULL ORDER BY run_id DESC LIMIT 1", (name,)
+                ).fetchone()
+                db.execute("INSERT INTO checks (run_id, company, source, found) VALUES (?, ?, ?, ?)", (run, name, source, found))
+                # shortcut: a fixed 50% threshold, per-source baselines if it proves noisy
+                if previous and found < previous[0] / 2:
+                    entries.append(f"{name} — проверьте источник: было {previous[0]} позиций, стало {found}")
+                for title, url, _ in jobs:
+                    new = db.execute("INSERT OR IGNORE INTO jobs VALUES (?, ?, ?, ?, ?)", (name, title, url, run, run)).rowcount
+                    db.execute("UPDATE jobs SET last_run = ? WHERE company = ? AND title = ? AND url = ?", (run, name, title, url))
+                    entries.append(f"{'🆕 ' if new else ''}{name} — {title}\n{url}")
                 if args.debug:
                     if board is None:
                         capture(f"{name} — список вакансий")
@@ -234,6 +269,7 @@ def scan(args):
                                 failed = True
             except (BrowserError, ValueError) as exc:
                 print(f"{name}: {exc}", file=sys.stderr)
+                db.execute("INSERT INTO checks (run_id, company, error) VALUES (?, ?, ?)", (run, name, str(exc)))
                 entries.append(f"{name} — ошибка проверки")
                 failed = True
             finally:
@@ -251,6 +287,9 @@ def scan(args):
             for caption, path in pictures:
                 with path.open("rb") as image:
                     telegram_call(token, "sendDocument", {"chat_id": chat, "caption": caption[:1024]}, {"document": image})
+            # Saved only after delivery, so a dry run or a failed send keeps the jobs marked as new.
+            db.execute("UPDATE runs SET finished_at = datetime('now'), failed = ? WHERE id = ?", (failed, run))
+            db.commit()
     return int(failed)
 
 
@@ -258,11 +297,12 @@ def main():
     parser = argparse.ArgumentParser(prog="jobwatch")
     command = parser.add_subparsers(dest="command", required=True).add_parser("scan")
     command.add_argument("--config", help="Defaults to jobwatch.local.yml if present, otherwise jobwatch.yml")
+    command.add_argument("--db", default="jobwatch.db", help="SQLite state file, created on first run (default: jobwatch.db)")
     command.add_argument("--debug", action="store_true")
     command.add_argument("--dry-run", action="store_true", help="Print digest without sending Telegram messages")
     try:
         return scan(parser.parse_args())
-    except (ValueError, OSError, BrowserError, yaml.YAMLError) as exc:
+    except (ValueError, OSError, BrowserError, yaml.YAMLError, sqlite3.Error) as exc:
         print(exc, file=sys.stderr)
         return 1
 

@@ -20,7 +20,7 @@ class ScanTest(unittest.TestCase):
 keywords: [QA]
 telegram: {chat_id: 123}
 """)
-            args = argparse.Namespace(config=config, dry_run=False, debug=True)
+            args = argparse.Namespace(config=config, dry_run=False, debug=True, db=Path(tmp) / "state.db")
             with patch.object(jobwatch, "sync_playwright") as driver, patch.object(jobwatch, "telegram_call") as send, patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 page = driver.return_value.__enter__.return_value.chromium.launch.return_value.new_page.return_value
                 page.locator.return_value.filter.return_value.count.return_value = 0
@@ -34,7 +34,7 @@ telegram: {chat_id: 123}
                 page.screenshot.side_effect = lambda path, **kwargs: path.write_bytes(b"PNG")
                 self.assertEqual(jobwatch.scan(args), 1)
                 digest, listing, detail = send.call_args_list
-                self.assertEqual(digest.args[2]["text"], "Offline — ошибка проверки\n\nExample — Senior QA\nhttps://example.test/1\n\nExample — QA Analyst\nhttps://example.test/jobs")
+                self.assertEqual(digest.args[2]["text"], "Offline — ошибка проверки\n\n🆕 Example — Senior QA\nhttps://example.test/1\n\n🆕 Example — QA Analyst\nhttps://example.test/jobs")
                 self.assertEqual([listing.args[1], detail.args[1]], ["sendDocument", "sendDocument"])
 
     def test_full_list_link_load_more_and_next(self):
@@ -64,11 +64,31 @@ telegram: {chat_id: 123}
                 return Mock(), second
             return None
         with patch.object(jobwatch, "next_listing_control", side_effect=action):
-            result = jobwatch.collect(page, {"url": start}, re.compile("QA"))
+            result, found = jobwatch.collect(page, {"url": start}, re.compile("QA"))
+        self.assertEqual(found, 3)
         self.assertEqual(result, [
             ("QA One", base + "/one", True), ("QA Two", base + "/two", True),
             ("QA Three", second, False),
         ])
+
+    def test_state_marks_new_jobs_and_count_drops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
+
+            def run(jobs, found, dry_run=False):
+                args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, db=Path(tmp) / "state.db")
+                out = io.StringIO()
+                with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found)), \
+                        patch.object(jobwatch, "telegram_call"), patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(out):
+                    self.assertEqual(jobwatch.scan(args), 0)
+                return out.getvalue().strip()
+
+            one, two = ("QA One", "https://example.test/1", True), ("QA Two", "https://example.test/2", True)
+            self.assertEqual(run([one], 10), "🆕 Example — QA One\nhttps://example.test/1")
+            self.assertEqual(run([two], 2, dry_run=True), "Example — проверьте источник: было 10 позиций, стало 2\n\n🆕 Example — QA Two\nhttps://example.test/2")
+            self.assertEqual(run([one, two], 9), "Example — QA One\nhttps://example.test/1\n\n🆕 Example — QA Two\nhttps://example.test/2")
+            self.assertEqual(run([two], 9), "Example — QA Two\nhttps://example.test/2")
 
     def test_missing_listing_fails(self):
         page = Mock()

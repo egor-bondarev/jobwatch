@@ -10,7 +10,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
     && pip install --no-cache-dir . \
     && playwright install --with-deps chromium \
     && chmod -R a+rX /ms-playwright \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir /data && chown 65534:65534 /data
 COPY jobwatch.yml .
 USER 65534:65534
-ENTRYPOINT ["jobwatch", "scan"]
+VOLUME /data
+ENTRYPOINT ["jobwatch", "scan", "--db", "/data/jobwatch.db"]

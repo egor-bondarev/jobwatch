@@ -30,17 +30,23 @@ Set the bot token in the `TELEGRAM_BOT_TOKEN` environment variable or in `telegr
 
 Open a chat with the bot, press **Start**, and run the scan again without `--dry-run`. Add `--debug` to receive PNG screenshots of the job list and each matching job that has its own page. For jobs without a separate page, the digest includes the exact title and a link to the list. If a site is unavailable, the scanner continues with the remaining companies and exits with status 1.
 
+### Tracking changes
+
+The scanner keeps its state in `jobwatch.db`, an SQLite file in the current directory that is created on the first run. Use `--db` to choose a different file. The digest marks jobs that no earlier digest included with 🆕. If a site returns less than half the positions of its previous successful check, the digest warns that the source may need attention. A dry run or a failed delivery saves nothing, so its jobs stay marked as new.
+
 To run the scan daily, add the command to cron using absolute paths to the executable and configuration file. Make sure the cron process has access to the bot token and chat ID.
 
 ## Docker
 
 ```sh
 docker build -t jobwatch .
-docker run --rm -i -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID \
+docker run --rm -i -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID -v jobwatch-data:/data \
   jobwatch --config /dev/stdin --dry-run < jobwatch.local.yml
 ```
 
 Each container runs one scan and exits. Remove `--dry-run` to send the digest. The shell reads the local configuration and passes it on stdin, so a private file can remain readable only by its owner. The container runs Python and Chromium and requires no Claude account.
+
+The state is kept in `/data/jobwatch.db` on the `jobwatch-data` volume, so later runs know which jobs are new. Without the volume, each run starts with empty state. To keep the configuration in the volume as well, copy it to `/data/jobwatch.yml` and pass `--config /data/jobwatch.yml` without stdin. Keep the bot token in the environment, not in that file.
 
 Pushes to `main` test the Linux/amd64 image and publish it to GHCR with a release manifest. Publishing a release and selecting it for deployment on Acer are separate operations.
 
