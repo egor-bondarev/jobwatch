@@ -1,4 +1,5 @@
 import argparse
+import html
 import json
 import os
 import re
@@ -476,6 +477,25 @@ def telegram_call(token, method, data, files=None):
         raise ValueError(f"Telegram {method}: request failed") from None
 
 
+def digest_text(found_jobs, notes):
+    """New jobs first, then the ones already reported, each company named once per section; titles link to the job.
+
+    Source problems follow the jobs. The text is Telegram HTML.
+    """
+    sections = []
+    for heading, wanted in (("🆕 Новые вакансии", True), ("Уже были в прошлых отчётах", False)):
+        companies = {}
+        for new, name, title, url in found_jobs:
+            if new == wanted:
+                companies.setdefault(name, []).append(f'• <a href="{html.escape(url)}">{html.escape(title)}</a>')
+        if companies:
+            sections.append(f"<b>{heading}</b>\n\n" + "\n\n".join(
+                f"<b>{html.escape(name)}</b>\n" + "\n".join(lines) for name, lines in companies.items()))
+    if notes:
+        sections.append("<b>Источники</b>\n" + "\n".join(html.escape(note) for note in notes))
+    return "\n\n".join(sections) or "Подходящих вакансий нет."
+
+
 def scan(args):
     config = load_config(args.config)
     telegram = config.get("telegram", {})
@@ -485,7 +505,7 @@ def scan(args):
         raise ValueError("Set the Telegram token and chat ID or pass --dry-run")
     words = "|".join(re.escape(word.strip()) for word in config["keywords"])
     pattern = re.compile(rf"(?<!\w)(?:{words})(?!\w)", re.I)
-    entries, pictures = [], []
+    entries, found_jobs, pictures = [], [], []
     failed = False
     with TemporaryDirectory() as temp, closing(open_db(args.db)) as db, sync_playwright() as playwright:
         run = db.execute("INSERT INTO runs (started_at) VALUES (datetime('now'))").lastrowid
@@ -528,7 +548,7 @@ def scan(args):
                 for title, url, _ in jobs:
                     new = db.execute("INSERT OR IGNORE INTO jobs VALUES (?, ?, ?, ?, ?)", (name, title, url, run, run)).rowcount
                     db.execute("UPDATE jobs SET last_run = ? WHERE company = ? AND title = ? AND url = ?", (run, name, title, url))
-                    entries.append(f"{'🆕 ' if new else ''}{name} — {title}\n{url}")
+                    found_jobs.append((bool(new), name, title, url))
                 if args.debug:
                     if board is None:
                         capture(f"{name} — список вакансий")
@@ -548,14 +568,18 @@ def scan(args):
             finally:
                 page.close()
         browser.close()
-        digest = "\n\n".join(entries) or "Подходящих вакансий нет."
+        digest = digest_text(found_jobs, entries)
         print(digest)
         if not args.dry_run:
             while digest:
-                cut = digest.rfind("\n\n", 0, 4000) if len(digest) > 4000 else len(digest)
+                # Cut between companies, or else between lines, so no HTML tag is split across messages.
+                cut = len(digest) if len(digest) <= 4000 else digest.rfind("\n\n", 0, 4000)
+                if cut <= 0:
+                    cut = digest.rfind("\n", 0, 4000)
                 if cut <= 0:
                     cut = 4000
-                telegram_call(token, "sendMessage", {"chat_id": chat, "text": digest[:cut], "disable_web_page_preview": True})
+                telegram_call(token, "sendMessage", {"chat_id": chat, "text": digest[:cut], "parse_mode": "HTML",
+                                                     "disable_web_page_preview": True})
                 digest = digest[cut:].lstrip("\n")
             for caption, path in pictures:
                 with path.open("rb") as image:
