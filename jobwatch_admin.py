@@ -520,7 +520,7 @@ def page(db, scanner, notice=None, problems=(), draft=None):
 
 <section class="block">
   <div class="title-row"><h2>Компании</h2><span class="count num" id="companies-count">{len(shown["companies"] or [{}])}</span></div>
-  <p class="hint">{first_run}Для Ashby, Greenhouse, Lever и Workday укажите адрес доски вакансий: их читают через API, селектор не нужен.</p>
+  <p class="hint">{first_run}Для Ashby, Greenhouse, Lever, Workday и BambooHR укажите адрес доски вакансий: их читают через API, селектор не нужен.</p>
   <table>
     <colgroup><col class="name"><col><col class="selector"><col class="del"></colgroup>
     <thead><tr><th>Название</th><th>Адрес страницы вакансий</th><th>CSS-селектор</th><th><span class="sr-only">Удалить</span></th></tr></thead>
