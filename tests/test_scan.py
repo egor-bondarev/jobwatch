@@ -13,6 +13,15 @@ import yaml
 import jobwatch
 
 
+NEW = "<b>🆕 Новые вакансии</b>\n\n"
+SEEN = "<b>Уже были в прошлых отчётах</b>\n\n"
+UNVERIFIED = "Example — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт"
+
+
+def link(url, title):
+    return f'• <a href="{url}">{title}</a>'
+
+
 class ScanTest(unittest.TestCase):
     def test_digest_and_debug_delivery(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -37,8 +46,24 @@ telegram: {chat_id: 123}
                 page.screenshot.side_effect = lambda path, **kwargs: path.write_bytes(b"PNG")
                 self.assertEqual(jobwatch.scan(args), 1)
                 digest, listing, detail = send.call_args_list
-                self.assertEqual(digest.args[2]["text"], "Offline — ошибка проверки\n\nExample — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт\n\n🆕 Example — Senior QA\nhttps://example.test/1\n\n🆕 Example — QA Analyst\nhttps://example.test/jobs")
+                self.assertEqual(digest.args[2]["text"], NEW + "<b>Example</b>\n" + link("https://example.test/1", "Senior QA") + "\n"
+                                 + link("https://example.test/jobs", "QA Analyst") + "\n\n<b>Источники</b>\nOffline — ошибка проверки\n"
+                                 + UNVERIFIED)
+                self.assertEqual(digest.args[2]["parse_mode"], "HTML")
                 self.assertEqual([listing.args[1], detail.args[1]], ["sendDocument", "sendDocument"])
+
+    def test_digest_puts_new_jobs_first_and_names_each_company_once(self):
+        digest = jobwatch.digest_text([
+            (False, "Alpha", "QA One", "https://a.test/1"),
+            (True, "Beta", "QA & <Ops>", "https://b.test/?a=1&b=2"),
+            (False, "Alpha", "QA Two", "https://a.test/2"),
+            (True, "Alpha", "QA Three", "https://a.test/3"),
+        ], ["Gamma — ошибка проверки"])
+        self.assertEqual(digest, NEW
+                         + "<b>Beta</b>\n" + link("https://b.test/?a=1&amp;b=2", "QA &amp; &lt;Ops&gt;") + "\n\n"
+                         + "<b>Alpha</b>\n" + link("https://a.test/3", "QA Three") + "\n\n"
+                         + SEEN + "<b>Alpha</b>\n" + link("https://a.test/1", "QA One") + "\n" + link("https://a.test/2", "QA Two")
+                         + "\n\n<b>Источники</b>\nGamma — ошибка проверки")
 
     def test_full_list_link_load_more_and_next(self):
         page = Mock()
@@ -88,15 +113,17 @@ telegram: {chat_id: 123}
                 return out.getvalue().strip()
 
             one, two = ("QA One", "https://example.test/1", True), ("QA Two", "https://example.test/2", True)
-            self.assertEqual(run([one], 10), "🆕 Example — QA One\nhttps://example.test/1")
-            self.assertEqual(run([two], 2, dry_run=True), "Example — проверьте источник: было 10 позиций, стало 2\n\n🆕 Example — QA Two\nhttps://example.test/2")
-            self.assertEqual(run([one, two], 9), "Example — QA One\nhttps://example.test/1\n\n🆕 Example — QA Two\nhttps://example.test/2")
-            self.assertEqual(run([two], 9), "Example — QA Two\nhttps://example.test/2")
+            item = lambda job: "<b>Example</b>\n" + link(job[1], job[0])
+            self.assertEqual(run([one], 10), NEW + item(one))
+            self.assertEqual(run([two], 2, dry_run=True),
+                             NEW + item(two) + "\n\n<b>Источники</b>\nExample — проверьте источник: было 10 позиций, стало 2")
+            # The dry run did not save QA Two, so it is still new.
+            self.assertEqual(run([one, two], 9), NEW + item(two) + "\n\n" + SEEN + item(one))
+            self.assertEqual(run([two], 9), SEEN + item(two))
 
-            unverified = "Example — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт"
-            self.assertEqual(run([], 9, verified=False), unverified)
+            self.assertEqual(run([], 9, verified=False), "<b>Источники</b>\n" + UNVERIFIED)
             self.assertEqual(run([], 9, verified=False), "Подходящих вакансий нет.")
-            self.assertEqual(run([], 9), "Example — источник снова работает")
+            self.assertEqual(run([], 9), "<b>Источники</b>\nExample — источник снова работает")
             self.assertEqual(run([], 9), "Подходящих вакансий нет.")
 
     def test_json_job_lists(self):
