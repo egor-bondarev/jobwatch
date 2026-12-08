@@ -20,7 +20,10 @@ jobs:
           persist-credentials: false
       - name: Build and test the release image
         run: |
-          docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" -t jobwatch:release .
+          # Reuse layers from the last published image: a fresh runner otherwise rebuilds the 300 MB browser
+          # layer with a new digest on every release, and Acer downloads it again.
+          docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --build-arg BUILDKIT_INLINE_CACHE=1 --cache-from "ghcr.io/${GITHUB_REPOSITORY,,}:main" -t jobwatch:release .
           docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python jobwatch:release -m unittest discover -s tests
           docker run --rm --network none --entrypoint python jobwatch:release -c '
           from playwright.sync_api import sync_playwright
@@ -39,6 +42,9 @@ jobs:
           trap 'docker logout ghcr.io >/dev/null' EXIT
           docker tag jobwatch:release "$image:sha-$GITHUB_SHA"
           docker push "$image:sha-$GITHUB_SHA"
+          # The next build takes its cache from this tag; deploys still select images by digest.
+          docker tag jobwatch:release "$image:main"
+          docker push "$image:main"
           # Ask the registry: with the containerd image store the push yields an index that RepoDigests may not list.
           digest=$(docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -r .digest)
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
