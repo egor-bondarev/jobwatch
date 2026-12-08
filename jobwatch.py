@@ -103,10 +103,15 @@ def ats_jobs(url):
     """Return (title, link) pairs from a known ATS job board API, or None for any other site."""
     parts = urlsplit(url)
     host, path = parts.hostname, [p for p in parts.path.split("/") if p]
-    if not path:
+    bamboohr = bool(host) and host.endswith(".bamboohr.com")
+    if not path and not bamboohr:
         return None
-    slug = path[0]
+    slug = path[0] if path else ""
     try:
+        if bamboohr:
+            # The company is the subdomain, so any page of the board works, /careers included.
+            data = get_json(f"https://{host}/careers/list")
+            return [(job["jobOpeningName"], f"https://{host}/careers/{job['id']}") for job in data["result"]]
         if host == "jobs.ashbyhq.com":
             data = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
             return [(job["title"], job["jobUrl"]) for job in data["jobs"]]
