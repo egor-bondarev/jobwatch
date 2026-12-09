@@ -29,7 +29,7 @@ class ScanTest(unittest.TestCase):
             config.write_text("""companies:
   - {name: Offline, url: 'https://offline.test'}
   - {name: Example, url: 'https://example.test/jobs'}
-keywords: [QA]
+keywords: [QA, Test]
 telegram: {chat_id: 123}
 """)
             args = argparse.Namespace(config=config, dry_run=False, debug=True, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
@@ -41,7 +41,7 @@ telegram: {chat_id: 123}
                 page.goto.side_effect = [ValueError("offline"), None, None]
                 page.locator.return_value.evaluate_all.return_value = [
                     ("Senior QA", ""), ("Senior QA", "https://example.test/1"),
-                    ("QA Analyst", ""), ("Equal", ""),
+                    ("QA Analyst", ""), ("Equal", ""), (" TEST ", "https://example.test/2"),
                 ]
                 page.screenshot.side_effect = lambda path, **kwargs: path.write_bytes(b"PNG")
                 self.assertEqual(jobwatch.scan(args), 1)
@@ -64,6 +64,40 @@ telegram: {chat_id: 123}
                          + "<b>Alpha</b>\n" + link("https://a.test/3", "QA Three") + "\n\n"
                          + SEEN + "<b>Alpha</b>\n" + link("https://a.test/1", "QA One") + "\n" + link("https://a.test/2", "QA Two")
                          + "\n\n<b>Источники</b>\nGamma — ошибка проверки")
+
+    def test_scan_asks_the_agent_once_about_each_unreadable_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            config.write_text("""companies:
+  - {name: Example, url: 'https://example.test/jobs'}
+  - {name: Other, url: 'https://other.test/jobs'}
+keywords: [QA]
+telegram: {chat_id: 123}
+""")
+            args = argparse.Namespace(config=config, dry_run=False, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            answers = [([("QA Engineer", "https://example.test/1", True), ("Designer", "https://example.test/2", True)], 2, "2 jobs"),
+                       ValueError("Claude Code failed: not logged in")]
+            with patch.object(jobwatch, "sync_playwright") as driver, patch.object(jobwatch, "telegram_call") as send, \
+                    patch.object(jobwatch, "write_recipe", side_effect=answers) as agent, \
+                    patch.object(jobwatch.shutil, "which", return_value="/bin/claude"), \
+                    patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test", CLAUDE_CODE_OAUTH_TOKEN="token"), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                page = driver.return_value.__enter__.return_value.chromium.launch.return_value.new_page.return_value
+                page.locator.return_value.filter.return_value.count.return_value = 0
+                page.locator.return_value.count.return_value = 0
+                page.url = "https://example.test/jobs"
+                page.locator.return_value.evaluate_all.return_value = [("Build the future of QA", "")]
+                self.assertEqual(jobwatch.scan(args), 0)
+                digest = send.call_args.args[2]["text"]
+                self.assertIn("<b>Example</b>\n" + link("https://example.test/1", "QA Engineer") + "\n\n<b>Other</b>", digest)
+                self.assertNotIn("Designer", digest)
+                self.assertTrue(digest.endswith("<b>Вызовы ИИ</b>\n"
+                                                "Example — рецепт подобран, попыток: 2, позиций на странице: 2\n"
+                                                "Other — рецепт не подобран, попыток: 1. Claude Code failed: not logged in"))
+                self.assertEqual(agent.call_args_list[0].args[3], Path(tmp) / "agent-recipes" / "example.yml")
+                jobwatch.scan(args)
+                self.assertEqual(agent.call_count, 2)
+                self.assertNotIn("Вызовы ИИ", send.call_args.args[2]["text"])
 
     def test_full_list_link_load_more_and_next(self):
         page = Mock()
@@ -243,7 +277,8 @@ function more() {
         post = lambda url, json, **_: Mock(json=lambda: {"total": 21, "jobPostings": pages[json["offset"] // 20]})
         with patch.object(jobwatch.requests, "get", side_effect=get), patch.object(jobwatch.requests, "post", side_effect=post) as sent:
             self.assertEqual(jobwatch.ats_jobs("https://jobs.ashbyhq.com/linear"), [("QA", "https://a/1")])
-            self.assertEqual(jobwatch.ats_jobs("https://job-boards.greenhouse.io/gitlab"), [("QA", "https://g/1")])
+            for board in ("https://job-boards.greenhouse.io/gitlab", "https://job-boards.eu.greenhouse.io/gitlab"):
+                self.assertEqual(jobwatch.ats_jobs(board), [("QA", "https://g/1")])
             self.assertEqual(jobwatch.ats_jobs("https://jobs.eu.lever.co/acme"), [("QA", "https://l/1")])
             for board in ("https://acme.bamboohr.com/careers", "https://acme.bamboohr.com"):
                 self.assertEqual(jobwatch.ats_jobs(board), [("QA", "https://acme.bamboohr.com/careers/7")])

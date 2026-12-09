@@ -33,6 +33,7 @@ jobs:
               page.set_content("<h1>Jobwatch</h1>")
               assert page.locator("h1").inner_text() == "Jobwatch"
               browser.close()'
+          docker run --rm --network none --entrypoint claude jobwatch:release --version
       - name: Publish the tested image and write the release manifest
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}

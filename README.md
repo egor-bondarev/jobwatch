@@ -50,6 +50,8 @@ If [Claude Code](https://claude.com/claude-code) is installed and signed in, it 
 
 Claude Code opens the company's page in a headless browser through the [Playwright MCP server](https://github.com/microsoft/playwright-mcp), which `npx` downloads on first use (Node.js 20 or later). It gets the browser tools and no others, so it cannot run commands or edit files. The scanner then tests the proposed recipe. It saves the recipe only if the recipe collects at least one job, matches `expect_count` when set, and finds at least as many jobs as Claude Code counted. Otherwise, the scanner tells Claude Code what went wrong and asks again, up to `--attempts` times (3 by default). Each attempt may spend up to `--budget` US dollars (2 by default). If the company already has a recipe, Claude Code is asked to fix it. Review the saved file before relying on it.
 
+A scan can also ask Claude Code by itself. When `CLAUDE_CODE_OAUTH_TOKEN` (create one with `claude setup-token`) or `ANTHROPIC_API_KEY` is set and `claude` is installed, a scan that cannot confirm a company's job list asks for a recipe for that page, the same way as `jobwatch recipe`. It asks about each page once, whatever the outcome, and about at most two pages per scan. These recipes are saved in `agent-recipes` next to the state database; a recipe of the same name in the recipes directory takes precedence. The digest lists every request under **Вызовы ИИ**: whether a recipe was found, after how many attempts, and why not. A request is remembered only when the digest is delivered, so a dry run asks again.
+
 ### Sending results to Telegram
 
 Set the bot token in the `TELEGRAM_BOT_TOKEN` environment variable or in `telegram.bot_token` in your local configuration. To use a different environment variable, put its name in `telegram.bot_token_env`. Set the chat ID in `TELEGRAM_CHAT_ID` or in `telegram.chat_id`.
@@ -84,7 +86,7 @@ docker run -d --name jobwatch -p 8090:8090 -e TZ=Asia/Tashkent \
   -e JOBWATCH_ADMIN_PASSWORD -e TELEGRAM_BOT_TOKEN -v jobwatch-data:/data jobwatch
 ```
 
-The default image runs the web admin on port 8090. It runs Python and Chromium and requires no Claude account. The settings and the state are kept in `/data/jobwatch.db` on the `jobwatch-data` volume. Recipes are read from `/data/recipes`.
+The image runs the web admin on port 8090. The settings and the state are kept in `/data/jobwatch.db` on the `jobwatch-data` volume. Recipes are read from `/data/recipes`, and the recipes scans ask Claude Code for are kept in `/data/agent-recipes`. The image includes Claude Code, Node.js, and the Playwright MCP server; scans use them only if a Claude token or API key is passed, as described in [Writing recipes with Claude Code](#writing-recipes-with-claude-code).
 
 To run one scan from a file instead, override the entry point:
 
@@ -93,15 +95,12 @@ docker run --rm -i -e TELEGRAM_BOT_TOKEN -e TELEGRAM_CHAT_ID -v jobwatch-data:/d
   jobwatch scan --db /data/jobwatch.db --recipes /data/recipes --config /dev/stdin --dry-run < jobwatch.local.yml
 ```
 
-To write recipes in Docker, build the `agent` image. It adds Node.js, Claude Code, and the Playwright MCP server to the scanner. Create a token with `claude setup-token` and pass it in `CLAUDE_CODE_OAUTH_TOKEN`, or pass an API key in `ANTHROPIC_API_KEY`:
+To write one recipe in Docker, pass the token and override the entry point:
 
 ```sh
-docker build --target agent -t jobwatch-agent .
-docker run --rm -i -e CLAUDE_CODE_OAUTH_TOKEN -v jobwatch-data:/data \
-  jobwatch-agent --config /dev/stdin "Acme Corp" < jobwatch.local.yml
+docker run --rm -i -e CLAUDE_CODE_OAUTH_TOKEN -v jobwatch-data:/data --entrypoint jobwatch \
+  jobwatch recipe --recipes /data/agent-recipes --config /dev/stdin "Acme Corp" < jobwatch.local.yml
 ```
-
-The recipe is saved in `/data/recipes`, where the scanner reads it. The default image does not include Claude Code.
 
 Pushes to `main` test the Linux/amd64 image and publish it to GHCR with a release manifest. Publishing a release and selecting it for deployment on Acer are separate operations.
 
