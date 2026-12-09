@@ -15,7 +15,6 @@ import jobwatch
 
 NEW = "<b>🆕 Новые вакансии</b>\n\n"
 SEEN = "<b>Уже были в прошлых отчётах</b>\n\n"
-UNVERIFIED = "Example — список вакансий не подтверждён: его не нашли ни API, ни JSON страницы, ни рецепт. Проверьте сайт или добавьте рецепт"
 
 
 def link(url, title):
@@ -47,8 +46,7 @@ telegram: {chat_id: 123}
                 self.assertEqual(jobwatch.scan(args), 1)
                 digest, listing, detail = send.call_args_list
                 self.assertEqual(digest.args[2]["text"], NEW + "<b>Example</b>\n" + link("https://example.test/1", "Senior QA") + "\n"
-                                 + link("https://example.test/jobs", "QA Analyst") + "\n\n<b>Источники</b>\nOffline — ошибка проверки\n"
-                                 + UNVERIFIED)
+                                 + link("https://example.test/jobs", "QA Analyst") + "\n\n<b>Источники</b>\nOffline — ошибка проверки")
                 self.assertEqual(digest.args[2]["parse_mode"], "HTML")
                 self.assertEqual([listing.args[1], detail.args[1]], ["sendDocument", "sendDocument"])
 
@@ -155,10 +153,15 @@ telegram: {chat_id: 123}
             self.assertEqual(run([one, two], 9), NEW + item(two) + "\n\n" + SEEN + item(one))
             self.assertEqual(run([two], 9), SEEN + item(two))
 
-            self.assertEqual(run([], 9, verified=False), "<b>Источники</b>\n" + UNVERIFIED)
+            # An unconfirmed list is shown on the results page, not in the digest.
             self.assertEqual(run([], 9, verified=False), "Подходящих вакансий нет.")
-            self.assertEqual(run([], 9), "<b>Источники</b>\nExample — источник снова работает")
             self.assertEqual(run([], 9), "Подходящих вакансий нет.")
+            # A recipe that replaces the page guess counts only jobs, so its smaller count is no drop.
+            recipes = Path(tmp) / "recipes"
+            recipes.mkdir()
+            (recipes / "example.yml").write_text("titles: .job\n")
+            with patch.object(jobwatch, "run_recipe", return_value=([], 2, None)):
+                self.assertEqual(run([], 9), "Подходящих вакансий нет.")
 
     def test_json_job_lists(self):
         jobs = lambda data, url: list(jobwatch.json_jobs(data, url))
@@ -231,6 +234,23 @@ function more() {
             ("QA Three", "https://jobs.test/3", True), ("QA Two", "https://jobs.test/careers", False),
         ])
         self.assertEqual((found, expected), (6, 6))
+
+    def test_cookie_banner_is_refused(self):
+        banner = """<div id="{id}" style="position:fixed;inset:0"><p>We use cookies</p>
+<button onclick="document.title='accepted'">Allow all cookies</button>
+<button onclick="document.title='rejected'; this.parentNode.remove()">{reject}</button></div>"""
+        with jobwatch.sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            titles = []
+            for html in (banner.format(id="cookie-consent", reject="Reject all cookies"),
+                         banner.format(id="cookieBanner", reject="Отклонить"),
+                         banner.format(id="cookie-consent", reject="Settings"), "<h1>No banner</h1>"):
+                page.set_content(html)
+                jobwatch.reject_cookies(page)
+                titles.append(page.title())
+            browser.close()
+        self.assertEqual(titles, ["rejected", "rejected", "", ""])
 
     def test_agent_recipe_is_tested_before_saving(self):
         answers = [
