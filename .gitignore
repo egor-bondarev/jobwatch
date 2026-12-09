@@ -12,3 +12,4 @@ jobwatch.db*
 test-results/
 playwright-report/
 .DS_Store
+agent-recipes/
