@@ -297,6 +297,26 @@ td { padding: .5rem; border-bottom: 1px solid var(--hairline); vertical-align: t
 th:first-child, td:first-child { padding-left: 0; }
 th:last-child, td:last-child { padding-right: 0; text-align: right; }
 col.name { width: 14rem; } col.selector { width: 13rem; } col.del { width: 3.25rem; }
+thead th { position: sticky; top: 0; z-index: 1; background: var(--paper); }
+
+.table-tools { display: flex; align-items: center; gap: .75rem; margin-bottom: .75rem; }
+.table-tools label { color: var(--slate); }
+.table-tools input[type=search] { font: inherit; width: 18rem; min-height: 40px; padding: .4375rem .75rem;
+  border: 1px solid var(--frame); border-radius: 8px; background: var(--paper); color: var(--ink); }
+.table-tools input[type=search]:hover { border-color: var(--ink); }
+.table-tools .add { margin-left: auto; }
+/* Company cells read as table text and turn into a field under the pointer or the keyboard. */
+.companies td { padding-top: .25rem; padding-bottom: .25rem; }
+.companies tbody tr:hover td { background: var(--mist); }
+.companies input { border-color: transparent; background: transparent; }
+.companies input:hover { border-color: var(--frame); background: var(--paper); }
+.companies input:focus { border-color: var(--frame); background: var(--paper); }
+/* An empty selector is the usual case; its hint shows only on the cell being edited, not on every row. */
+.companies input[name=selector]:not(:hover):not(:focus)::placeholder { color: transparent; }
+button.sort { min-height: 32px; padding: 0 .25rem 0 0; border: 0; background: none; color: inherit; font-weight: inherit; gap: .25rem; }
+button.sort:hover { background: none; color: var(--ink); }
+th[aria-sort=descending] button.sort svg { transform: rotate(180deg); }
+.none { padding: 1rem 0 0; color: var(--slate); }
 .results td { padding-top: .75rem; padding-bottom: .75rem; }
 .results th:last-child, .results td:last-child { text-align: left; }
 td.error { color: var(--error); }
@@ -335,13 +355,55 @@ const recount = () => {
   const count = document.querySelector('#companies-count');
   if (count) count.textContent = document.querySelectorAll('#companies tr').length;
 };
-form.addEventListener('input', changed);
+const search = document.getElementById('company-search');
+const companies = () => [...document.querySelectorAll('#companies tr')];
+const nameOf = (row) => row.querySelector('input[name=name]').value.trim();
+// A row without a name is a new one, so the search never hides it.
+const filter = () => {
+  const query = search.value.trim().toLocaleLowerCase('ru');
+  let shown = 0;
+  for (const row of companies()) {
+    row.hidden = Boolean(query) && Boolean(nameOf(row)) && !nameOf(row).toLocaleLowerCase('ru').includes(query);
+    if (!row.hidden) shown++;
+  }
+  document.getElementById('companies-shown').textContent = query ? `Показано ${shown} из ${companies().length}` : '';
+  const none = document.getElementById('companies-none');
+  none.hidden = !query || shown > 0;
+  none.querySelector('q').textContent = search.value.trim();
+};
+const header = document.querySelector('th[aria-sort]');
+const collator = new Intl.Collator('ru', {sensitivity: 'base', numeric: true});
+// Sorting moves rows only; the saved order follows the table as it is when saved.
+const sort = (direction) => {
+  header.setAttribute('aria-sort', direction);
+  const sign = direction === 'ascending' ? 1 : -1;
+  const body = document.getElementById('companies');
+  companies().sort((a, b) => {
+    const [x, y] = [nameOf(a), nameOf(b)];
+    return !x || !y ? Number(!x) - Number(!y) : sign * collator.compare(x, y);
+  }).forEach((row) => body.append(row));
+};
+header.querySelector('button').addEventListener('click', () =>
+  sort(header.getAttribute('aria-sort') === 'ascending' ? 'descending' : 'ascending'));
+sort('ascending');
+search.addEventListener('input', filter);
+search.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') event.preventDefault();
+  if (event.key === 'Escape' && search.value) { search.value = ''; filter(); }
+});
+document.getElementById('companies-none').querySelector('button').addEventListener('click', () => {
+  search.value = '';
+  filter();
+  search.focus();
+});
+form.addEventListener('input', (event) => { if (event.target !== search) changed(); });
 form.addEventListener('click', (event) => {
   const add = event.target.closest('[data-add]');
   const remove = event.target.closest('[data-remove]');
   if (add) {
     const item = document.getElementById(add.dataset.add + '-new').content.firstElementChild.cloneNode(true);
-    document.getElementById(add.dataset.add).append(item);
+    const list = document.getElementById(add.dataset.add);
+    if (add.dataset.at === 'start') list.prepend(item); else list.append(item);
     item.querySelector('input').focus();
   } else if (remove) {
     const list = remove.closest('[data-list]');
@@ -352,6 +414,7 @@ form.addEventListener('click', (event) => {
   }
   changed();
   recount();
+  filter();
 });
 """
 
@@ -361,6 +424,7 @@ ICONS = {
     "info": '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>',
     "plus": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
     "delete": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
+    "sort": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>',
     "close": '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
 }
 
@@ -386,7 +450,7 @@ def company_row(company={}, index=None, errors={}):
     name, url = (f"name_{index}", f"url_{index}") if index is not None else ("", "")
     label = f"Удалить компанию {company['name']}" if company.get("name") else "Удалить строку"
     return f"""<tr data-item>
-  <td><input type="text" name="name"{invalid(name, errors) if name else ""} value="{e(company.get('name', ''))}" aria-label="Название">{field_error(name, errors)}</td>
+  <td><input type="text" name="name"{invalid(name, errors) if name else ""} value="{e(company.get('name', ''))}" aria-label="Название" placeholder="Название">{field_error(name, errors)}</td>
   <td><input type="url" name="url"{invalid(url, errors) if url else ""} value="{e(company.get('url', ''))}" aria-label="Адрес страницы вакансий" placeholder="https://">{field_error(url, errors)}</td>
   <td><input type="text" name="selector" value="{e(company.get('title_selector', ''))}" aria-label="CSS-селектор" placeholder="необязательно"></td>
   <td><button type="button" class="icon" data-remove aria-label="{e(label)}">{ICONS["delete"]}</button></td>
@@ -520,13 +584,19 @@ def page(db, scanner, notice=None, problems=(), draft=None):
 
 <section class="block">
   <div class="title-row"><h2>Компании</h2><span class="count num" id="companies-count">{len(shown["companies"] or [{}])}</span></div>
-  <p class="hint">{first_run}Для Ashby, Greenhouse, Lever, Workday и BambooHR укажите адрес доски вакансий: их читают через API, селектор не нужен.</p>
-  <table>
+  <p class="hint">{first_run}Чтобы изменить название, адрес или селектор, нажмите на ячейку. Для Ashby, Greenhouse, Lever, Workday и BambooHR укажите адрес доски вакансий: их читают через API, селектор не нужен.</p>
+  <div class="table-tools">
+    <label for="company-search">Найти по названию</label>
+    <input type="search" id="company-search" autocomplete="off">
+    <span class="hint num" id="companies-shown" role="status"></span>
+    <button type="button" class="add" data-add="companies" data-at="start">{ICONS["plus"]}Добавить компанию</button>
+  </div>
+  <table class="companies">
     <colgroup><col class="name"><col><col class="selector"><col class="del"></colgroup>
-    <thead><tr><th>Название</th><th>Адрес страницы вакансий</th><th>CSS-селектор</th><th><span class="sr-only">Удалить</span></th></tr></thead>
+    <thead><tr><th aria-sort="none"><button type="button" class="sort">Название{ICONS["sort"]}</button></th><th>Адрес страницы вакансий</th><th>CSS-селектор</th><th><span class="sr-only">Удалить</span></th></tr></thead>
     <tbody id="companies" data-list>{companies}</tbody>
   </table>
-  <button type="button" class="add" data-add="companies">{ICONS["plus"]}Добавить компанию</button>
+  <p class="none" id="companies-none" hidden>Нет компаний, в названии которых есть <q></q>. <button type="button" class="add" data-clear>Сбросить поиск</button></p>
   <template id="companies-new">{company_row()}</template>
 </section>
 
