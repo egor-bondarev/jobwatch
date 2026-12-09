@@ -76,7 +76,7 @@ The page listens on `127.0.0.1:8090` by default; use `--host` and `--port` to ch
 
 Scan times use the local time zone of the process, set by `TZ` in a container. If the admin was not running at a scheduled time, it scans once when it starts again. `/healthz` answers without a password.
 
-The page is built for a desktop browser in a light theme. Adding and deleting keyword and company rows needs JavaScript; nothing changes until you save.
+The page is built for a desktop browser in a light theme. Adding and deleting keyword and company rows, and searching and sorting the companies, need JavaScript; nothing changes until you save.
 
 ## Docker
 

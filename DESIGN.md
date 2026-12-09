@@ -35,9 +35,9 @@ Status colors pair with words, never color alone: error `#B3261E` (on `#FDECEA` 
 | Results   |  Keywords      [QA     x] [SDET   x] [+ Add keyword]  |
 |           |                                                       |
 |           |  Companies (12)                                       |
-|           |  Name     | Jobs page URL          | Selector  |  del |
+|           |  Find by name [      ]  Shown 3 of 12  [+ Add company]|
+|           |  Name ^   | Jobs page URL          | Selector  |  del |
 |           |  Linear   | https://jobs.ashby...  |           |  [x] |
-|           |  [+ Add company]                                      |
 |           |                                                       |
 | Reports   |  Schedule   [Mon][Tue]...[Sun]   times                |
 | go to     |  Telegram   chat id                                   |
@@ -54,6 +54,7 @@ Status colors pair with words, never color alone: error `#B3261E` (on `#FDECEA` 
 
 - One focal point per page: the status banner at the top of Settings, the table on Results.
 - Tables, not repeated labels: every list the owner edits (companies) is one table with a header row; adding a company adds a row, deleting the row removes the company on save.
+- The company table reads like a sheet, by the owner's call: cells look like text and become a field under the pointer (Frame border) or the keyboard (Blue focus ring), rows tint Mist on hover. Search by name and sort by name sit above it, the header stays pinned while scrolling, and a new row opens at the top.
 - Identity motif: the week marks. Seven day marks, filled Blue when the scan runs that day, are the only filled controls besides the primary button.
 - Flat: no shadows. Radius 12px on the panel, 8px on controls.
 - Motion: none beyond hover and pressed states.
