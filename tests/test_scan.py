@@ -29,7 +29,7 @@ class ScanTest(unittest.TestCase):
             config.write_text("""companies:
   - {name: Offline, url: 'https://offline.test'}
   - {name: Example, url: 'https://example.test/jobs'}
-keywords: [QA]
+keywords: [QA, Test]
 telegram: {chat_id: 123}
 """)
             args = argparse.Namespace(config=config, dry_run=False, debug=True, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
@@ -41,7 +41,7 @@ telegram: {chat_id: 123}
                 page.goto.side_effect = [ValueError("offline"), None, None]
                 page.locator.return_value.evaluate_all.return_value = [
                     ("Senior QA", ""), ("Senior QA", "https://example.test/1"),
-                    ("QA Analyst", ""), ("Equal", ""),
+                    ("QA Analyst", ""), ("Equal", ""), (" TEST ", "https://example.test/2"),
                 ]
                 page.screenshot.side_effect = lambda path, **kwargs: path.write_bytes(b"PNG")
                 self.assertEqual(jobwatch.scan(args), 1)
@@ -243,7 +243,8 @@ function more() {
         post = lambda url, json, **_: Mock(json=lambda: {"total": 21, "jobPostings": pages[json["offset"] // 20]})
         with patch.object(jobwatch.requests, "get", side_effect=get), patch.object(jobwatch.requests, "post", side_effect=post) as sent:
             self.assertEqual(jobwatch.ats_jobs("https://jobs.ashbyhq.com/linear"), [("QA", "https://a/1")])
-            self.assertEqual(jobwatch.ats_jobs("https://job-boards.greenhouse.io/gitlab"), [("QA", "https://g/1")])
+            for board in ("https://job-boards.greenhouse.io/gitlab", "https://job-boards.eu.greenhouse.io/gitlab"):
+                self.assertEqual(jobwatch.ats_jobs(board), [("QA", "https://g/1")])
             self.assertEqual(jobwatch.ats_jobs("https://jobs.eu.lever.co/acme"), [("QA", "https://l/1")])
             for board in ("https://acme.bamboohr.com/careers", "https://acme.bamboohr.com"):
                 self.assertEqual(jobwatch.ats_jobs(board), [("QA", "https://acme.bamboohr.com/careers/7")])

@@ -115,7 +115,7 @@ def ats_jobs(url):
         if host == "jobs.ashbyhq.com":
             data = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
             return [(job["title"], job["jobUrl"]) for job in data["jobs"]]
-        if host in {"boards.greenhouse.io", "job-boards.greenhouse.io"}:
+        if host in {"boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}:
             data = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs")
             return [(job["title"], job["absolute_url"]) for job in data["jobs"]]
         if host in {"jobs.lever.co", "jobs.eu.lever.co"}:
@@ -167,6 +167,8 @@ def next_listing_control(page, visited_urls):
     return None
 
 
+# Companies publish these to try their board; no real job carries such a title.
+PLACEHOLDER_TITLES = {"test", "тест"}
 JOB_WORD = re.compile(r"job|vacanc|position|opening|posting|career|requisition", re.I)
 GENERIC_KEYS = {"$", "data", "items", "results", "result", "records", "hits", "nodes", "content", "list", "rows"}
 TITLE_KEYS = ("title", "name", "text", "position", "jobTitle", "job_title")
@@ -536,6 +538,7 @@ def scan(args):
                         entries.append(f"{name} — рецепт собрал {found} позиций из {expected}")
                 else:
                     source, (jobs, found, verified) = "dom", collect(page, company, pattern)
+                jobs = [job for job in jobs if job[0].strip().casefold() not in PLACEHOLDER_TITLES]
                 last = db.execute(
                     "SELECT error IS NOT NULL, verified = 0 FROM checks WHERE company = ? ORDER BY run_id DESC LIMIT 1", (name,)
                 ).fetchone()
