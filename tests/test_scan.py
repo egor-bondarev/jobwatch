@@ -97,6 +97,41 @@ telegram: {chat_id: 123}
                 self.assertEqual(agent.call_count, 2)
                 self.assertNotIn("Вызовы ИИ", send.call_args.args[2]["text"])
 
+    def test_embedded_boards(self):
+        cases = {
+            "https://boards-api.greenhouse.io/v1/boards/toloka/jobs?content=true": "https://job-boards.greenhouse.io/toloka",
+            "https://job-boards.eu.greenhouse.io/embed/job_board?for=veeam&b=x": "https://job-boards.greenhouse.io/veeam",
+            "https://api.lever.co/v0/postings/airslate?mode=json": "https://jobs.lever.co/airslate",
+            "https://api.eu.lever.co/v0/postings/acme": "https://jobs.eu.lever.co/acme",
+            "https://jobs.ashbyhq.com/salmon-group?embed=js": "https://jobs.ashbyhq.com/salmon-group",
+            "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams": None,
+            "https://jobs.ashbyhq.com/salmon-group/9f1c": None,
+            "https://cdn.ashbyprd.com/frontend_non_user/x.js": None,
+        }
+        self.assertEqual({url: jobwatch.embedded_board(url) for url in cases}, cases)
+
+    def test_scan_reads_an_embedded_board_through_its_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
+            args = argparse.Namespace(config=config, dry_run=False, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            board = [("QA Engineer", "https://jobs.lever.co/example/1"), ("Designer", "https://jobs.lever.co/example/2")]
+
+            def collect(page, company, pattern):
+                handler = next(call.args[1] for call in page.on.call_args_list if call.args[0] == "request")
+                handler(Mock(url="https://api.lever.co/v0/postings/example?mode=json"))
+                raise ValueError("После нажатия список вакансий не изменился")
+
+            boards = lambda url: board if url == "https://jobs.lever.co/example" else None
+            with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", side_effect=collect) as scraped, \
+                    patch.object(jobwatch, "ats_jobs", side_effect=boards), patch.object(jobwatch, "telegram_call") as send, \
+                    patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(io.StringIO()):
+                self.assertEqual(jobwatch.scan(args), 0)
+                self.assertEqual(send.call_args.args[2]["text"], NEW + "<b>Example</b>\n" + link(*reversed(board[0])))
+                jobwatch.scan(args)
+                self.assertEqual(scraped.call_count, 1)
+                self.assertEqual(send.call_args.args[2]["text"], SEEN + "<b>Example</b>\n" + link(*reversed(board[0])))
+
     def test_full_list_link_load_more_and_next(self):
         page = Mock()
         page.locator.return_value.count.return_value = 0
@@ -310,6 +345,19 @@ function more() {
         with patch.object(jobwatch.requests, "get", return_value=Mock(json=lambda: {"wrong": []})):
             with self.assertRaisesRegex(ValueError, "Unexpected ATS"):
                 jobwatch.ats_jobs("https://jobs.ashbyhq.com/linear")
+
+    def test_peopleforce_board_reads_every_page(self):
+        pages = {
+            1: '<a href="/careers">Careers</a><a class="tw-stretched-link" href="/careers/v/1-qa">QA &amp; <b>Test</b></a>',
+            2: '<a class="tw-stretched-link" href="/careers/v/2-sdet">SDET</a>',
+            3: '<a class="tw-stretched-link" href="/careers/v/2-sdet">SDET</a>',  # past the end: the last page again
+        }
+        get = lambda url, params, **_: Mock(text=pages[params["page"]])
+        with patch.object(jobwatch.requests, "get", side_effect=get) as sent:
+            self.assertEqual(jobwatch.ats_jobs("https://acme.peopleforce.io/careers"), [
+                ("QA & Test", "https://acme.peopleforce.io/careers/v/1-qa"), ("SDET", "https://acme.peopleforce.io/careers/v/2-sdet"),
+            ])
+        self.assertEqual(sent.call_count, 3)
 
     def test_counted_all_jobs_link(self):
         self.assertRegex("All jobs\n44", jobwatch.MORE)
