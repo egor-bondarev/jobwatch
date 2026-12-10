@@ -584,7 +584,7 @@ def page(db, scanner, notice=None, problems=(), draft=None):
 
 <section class="block">
   <div class="title-row"><h2>Компании</h2><span class="count num" id="companies-count">{len(shown["companies"] or [{}])}</span></div>
-  <p class="hint">{first_run}Чтобы изменить название, адрес или селектор, нажмите на ячейку. Для Ashby, Greenhouse, Lever, Workday и BambooHR укажите адрес доски вакансий: их читают через API, селектор не нужен.</p>
+  <p class="hint">{first_run}Чтобы изменить название, адрес или селектор, нажмите на ячейку. Для Ashby, Greenhouse, Lever, Workday, BambooHR и PeopleForce укажите адрес доски вакансий: их читают через API, селектор не нужен.</p>
   <div class="table-tools">
     <label for="company-search">Найти по названию</label>
     <input type="search" id="company-search" autocomplete="off">

@@ -81,6 +81,8 @@ SCHEMA = [
     "CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK (id = 1), config TEXT NOT NULL, saved_at TEXT NOT NULL);",
     # Each time a scan asked the recipe agent about a company's page; a page is asked about once.
     "CREATE TABLE agent_runs (run_id INTEGER NOT NULL REFERENCES runs(id), company TEXT NOT NULL, url TEXT NOT NULL, saved INTEGER NOT NULL, attempts INTEGER NOT NULL, outcome TEXT NOT NULL);",
+    # The job board a company's page was seen loading, so later scans read it through its API.
+    "CREATE TABLE boards (company TEXT NOT NULL, url TEXT NOT NULL, board TEXT NOT NULL, PRIMARY KEY (company, url));",
 ]
 
 
@@ -102,12 +104,16 @@ def get_json(url, payload=None):
         raise ValueError(f"ATS API request failed ({url})") from None
 
 
+PEOPLEFORCE_JOB = re.compile(r'<a\b[^>]*\bhref="(/careers/v/\d+[^"]*)"[^>]*>(.*?)</a>', re.S)
+
+
 def ats_jobs(url):
     """Return (title, link) pairs from a known ATS job board API, or None for any other site."""
     parts = urlsplit(url)
     host, path = parts.hostname, [p for p in parts.path.split("/") if p]
     bamboohr = bool(host) and host.endswith(".bamboohr.com")
-    if not path and not bamboohr:
+    peopleforce = bool(host) and host.endswith(".peopleforce.io")
+    if not path and not (bamboohr or peopleforce):
         return None
     slug = path[0] if path else ""
     try:
@@ -115,6 +121,21 @@ def ats_jobs(url):
             # The company is the subdomain, so any page of the board works, /careers included.
             data = get_json(f"https://{host}/careers/list")
             return [(job["jobOpeningName"], f"https://{host}/careers/{job['id']}") for job in data["result"]]
+        if peopleforce:
+            # PeopleForce has no public API; its careers page is server-rendered with one link per vacancy.
+            jobs = {}
+            for number in range(1, 51):
+                try:
+                    response = requests.get(f"https://{host}/careers", params={"page": number}, timeout=30)
+                    response.raise_for_status()
+                except requests.RequestException:
+                    raise ValueError(f"ATS page request failed (https://{host}/careers)") from None
+                links = {f"https://{host}{href}": html.unescape(re.sub(r"<[^>]+>", "", title)).strip()
+                         for href, title in PEOPLEFORCE_JOB.findall(response.text)}
+                if links.keys() <= jobs.keys():
+                    break
+                jobs |= links
+            return [(title, link) for link, title in jobs.items()]
         if host == "jobs.ashbyhq.com":
             data = get_json(f"https://api.ashbyhq.com/posting-api/job-board/{slug}")
             return [(job["title"], job["jobUrl"]) for job in data["jobs"]]
@@ -138,6 +159,23 @@ def ats_jobs(url):
             return jobs
     except (KeyError, TypeError) as exc:
         raise ValueError(f"Unexpected ATS API response: missing {exc}") from None
+    return None
+
+
+EMBEDDED_BOARDS = (
+    (re.compile(r"https://boards-api\.greenhouse\.io/v1/boards/([\w-]+)"), "https://job-boards.greenhouse.io/{}"),
+    (re.compile(r"https://(?:job-)?boards(?:\.eu)?\.greenhouse\.io/embed/job_board(?:/js)?\?(?:.*&)?for=([\w-]+)"), "https://job-boards.greenhouse.io/{}"),
+    (re.compile(r"https://api\.lever\.co/v0/postings/([\w-]+)"), "https://jobs.lever.co/{}"),
+    (re.compile(r"https://api\.eu\.lever\.co/v0/postings/([\w-]+)"), "https://jobs.eu.lever.co/{}"),
+    (re.compile(r"https://jobs\.ashbyhq\.com/(?!api/)([\w.-]+)/?(?:\?|$)"), "https://jobs.ashbyhq.com/{}"),
+)
+
+
+def embedded_board(request_url):
+    """The board URL that ats_jobs reads, when a page's request is for an embedded Greenhouse, Lever or Ashby board."""
+    for pattern, board in EMBEDDED_BOARDS:
+        if match := pattern.match(request_url):
+            return board.format(match[1])
     return None
 
 
@@ -569,6 +607,9 @@ def scan(args):
                     pictures.append((caption, path))
 
                 board = ats_jobs(company["url"])
+                if board is None:
+                    embedded = db.execute("SELECT board FROM boards WHERE company = ? AND url = ?", (name, company["url"])).fetchone()
+                    board = ats_jobs(embedded[0]) if embedded else None
                 recipe = None if board is not None else load_recipe(args.recipes, name) or load_recipe(agent_recipes, name)
                 verified = True
                 if board is not None:
@@ -579,8 +620,22 @@ def scan(args):
                     if expected is not None and found != expected:
                         entries.append(f"{name} — рецепт собрал {found} позиций из {expected}")
                 else:
-                    source, (jobs, found, verified) = "dom", collect(page, company, pattern)
-                    if not verified and agent_ready and len(agent_notes) < AGENT_SITES_PER_RUN and not db.execute(
+                    requested = []
+                    page.on("request", lambda request: requested.append(request.url))
+                    try:
+                        source, (jobs, found, verified) = "dom", collect(page, company, pattern)
+                    except (BrowserError, ValueError):
+                        # A page that breaks the scraper still counts if it loaded its board.
+                        if not any(map(embedded_board, requested)):
+                            raise
+                    embedded = next(filter(None, map(embedded_board, requested)), None)
+                    if embedded:
+                        # The embed may load too late on another day; the API answers every time.
+                        listed = ats_jobs(embedded)
+                        db.execute("INSERT OR REPLACE INTO boards VALUES (?, ?, ?)", (name, company["url"], embedded))
+                        source, found, verified = "ats", len(listed), True
+                        jobs = [(title, url, True) for title, url in listed if pattern.search(title)]
+                    elif not verified and agent_ready and len(agent_notes) < AGENT_SITES_PER_RUN and not db.execute(
                         "SELECT 1 FROM agent_runs WHERE company = ? AND url = ?", (name, company["url"])
                     ).fetchone():
                         try:
