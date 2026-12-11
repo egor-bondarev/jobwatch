@@ -104,7 +104,7 @@ class Scanner:
         self.process = self.started = self.finished = self.returncode = None
         self.output = ""
         with closing(jobwatch.open_db(db_path)) as db:
-            self.last_attempt = utc(db.execute("SELECT max(started_at) FROM runs").fetchone()[0])
+            self.last_attempt = utc(db.execute("SELECT max(coalesce(finished_at, started_at)) FROM runs").fetchone()[0])
 
     @property
     def running(self):
@@ -133,7 +133,9 @@ class Scanner:
             self.output = (self.output + line)[-6000:]
         returncode = process.wait()
         os.unlink(config_path)
-        self.finished, self.returncode = datetime.now(timezone.utc), returncode
+        # A slot that passed while this scan ran is covered by it, so the scan is not repeated right after.
+        self.finished = self.last_attempt = datetime.now(timezone.utc)
+        self.returncode = returncode
 
 
 def due(config, saved, last_attempt, now):
@@ -634,6 +636,17 @@ def page(db, scanner, notice=None, problems=(), draft=None):
 
 class Handler(BaseHTTPRequestHandler):
     db_path = scanner = password = None
+
+    def handle_one_request(self):
+        started, self.status = time.monotonic(), None
+        super().handle_one_request()
+        if self.status is not None:
+            # One line per request: no headers or form data, so neither the password nor the settings get logged.
+            print(f"{datetime.now().astimezone():%Y-%m-%d %H:%M:%S} {self.client_address[0]} {self.command} "
+                  f"{urlsplit(self.path).path} {self.status} {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
+
+    def log_request(self, code="-", size="-"):
+        self.status = int(code)
 
     def log_message(self, format, *args):
         pass

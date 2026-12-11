@@ -1,12 +1,15 @@
 import base64
+import io
+import re
 import tempfile
 import threading
+import time
 import unittest
-from contextlib import closing
-from datetime import datetime, timedelta
+from contextlib import closing, redirect_stderr
+from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -40,6 +43,22 @@ class ScheduleTest(unittest.TestCase):
         # Saving the settings after a slot does not trigger a scan for it.
         self.assertFalse(admin.due(CONFIG, now - timedelta(minutes=5), None, now))
         self.assertFalse(admin.due(None, None, None, now))
+
+    def test_scan_running_at_a_slot_covers_it(self):
+        stamp = lambda moment: moment.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        started, finished = local(2026, 12, 7, 8, 59), local(2026, 12, 7, 9, 9)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "state.db"
+            with closing(jobwatch.open_db(db_path)) as db, db:
+                # A manual scan started a minute before the 09:00 slot and ended after it.
+                db.execute("INSERT INTO runs (started_at, finished_at) VALUES (?, ?)", (stamp(started), stamp(finished)))
+            scanner = admin.Scanner(db_path, Path(tmp) / "recipes")
+        self.assertFalse(admin.due(CONFIG, None, scanner.last_attempt, finished))
+        # The same while the admin keeps running: the scan's end counts, not only its start.
+        scanner.last_attempt = started
+        with patch.object(admin.os, "unlink"):
+            scanner._follow(Mock(stdout=[], wait=Mock(return_value=0)), "config.json")
+        self.assertFalse(admin.due(CONFIG, None, scanner.last_attempt, datetime.now(timezone.utc)))
 
     def test_schedule_is_checked_and_normalized(self):
         self.assertEqual(admin.check_schedule({"times": ["18:30", "9:00", "09:00"], "days": [4, 0]}),
@@ -113,6 +132,19 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(requests.get(self.url + "/", auth=("owner", "nope"), timeout=5).status_code, 401)
         self.assertIn("Jobwatch", requests.get(self.url + "/", auth=("owner", "pw"), timeout=5).text)
         self.assertEqual(self.post("/scan", {}, origin="http://evil.test").status_code, 403)
+
+    def test_requests_are_logged_without_secrets(self):
+        log = io.StringIO()
+        with redirect_stderr(log):
+            requests.get(self.url + "/?done=saved", auth=("owner", "pw"), timeout=5)
+            self.post("/settings", {"chat_id": "secret-chat"}, origin="http://evil.test")
+            requests.get(self.url + "/missing", auth=("owner", "pw"), timeout=5)
+            time.sleep(0.1)  # the server thread writes its line after the response
+        lines = log.getvalue().splitlines()
+        self.assertEqual([line.split(" ", 3)[3].rsplit(" ", 2)[0] for line in lines],
+                         ["GET / 200", "POST /settings 403", "GET /missing 404"])
+        self.assertNotIn("secret-chat", log.getvalue())
+        self.assertNotIn("pw", log.getvalue())
 
     def test_results_open_on_their_own_page_with_problems_first(self):
         get = lambda path: requests.get(self.url + path, auth=("owner", "pw"), timeout=5).text
