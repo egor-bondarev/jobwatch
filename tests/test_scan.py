@@ -270,6 +270,24 @@ function more() {
         ])
         self.assertEqual((found, expected), (6, 6))
 
+    def test_recipe_for_a_page_without_openings(self):
+        recipe = {"titles": "#roles a", "no_jobs": 'p:has-text("No open roles")', "steps": []}
+        pages = {"https://jobs.test/empty": '<div id="roles"></div><p>No open roles right now</p>',
+                 "https://jobs.test/hiring": '<div id="roles"><a href="/1">QA Engineer</a></div>',
+                 "https://jobs.test/changed": '<ul class="roles"><li>QA Engineer</li></ul>'}
+        with jobwatch.sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            page.route("https://jobs.test/**", lambda route: route.fulfill(content_type="text/html", body=pages[route.request.url]))
+            empty = jobwatch.run_recipe(page, {"url": "https://jobs.test/empty"}, recipe, re.compile("QA"))
+            hiring = jobwatch.run_recipe(page, {"url": "https://jobs.test/hiring"}, recipe, re.compile("QA"))
+            # The message is gone but the titles selector no longer matches: an error, not a quiet zero.
+            with self.assertRaisesRegex(ValueError, "No jobs collected"):
+                jobwatch.run_recipe(page, {"url": "https://jobs.test/changed"}, recipe, re.compile("QA"))
+            browser.close()
+        self.assertEqual(empty, ([], 0, 0))
+        self.assertEqual(hiring, ([("QA Engineer", "https://jobs.test/1", True)], 1, None))
+
     def test_cookie_banner_is_refused(self):
         banner = """<div id="{id}" style="position:fixed;inset:0"><p>We use cookies</p>
 <button onclick="document.title='accepted'">Allow all cookies</button>
@@ -314,10 +332,33 @@ function more() {
         self.assertEqual(first[first.index("--allowedTools") + 1], "mcp__playwright")
         self.assertIn("Testing it failed: it collected no jobs", second[second.index("-p") + 1])
 
+    def test_agent_stops_when_the_site_refuses_the_page(self):
+        answer = {"titles": ".job", "steps": [], "jobs_seen": 2, "notes": ""}
+        claude = lambda command, **kwargs: Mock(stdout=json.dumps({"is_error": False, "structured_output": answer, "total_cost_usd": 0.1}))
+        refused = ValueError("HTTP 429 (https://acme.notion.site/Jobs)")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(jobwatch.subprocess, "run", side_effect=claude) as asked, \
+                patch.object(jobwatch, "run_recipe", side_effect=refused), redirect_stderr(io.StringIO()):
+            result = jobwatch.write_recipe({"name": "Acme", "url": "https://acme.notion.site/Jobs"}, Mock(), "/chromium",
+                                           Path(tmp) / "acme.yml", 3, 1.0)
+        self.assertEqual(result, (None, 1, "HTTP 429 (https://acme.notion.site/Jobs) ($0.10)"))
+        self.assertEqual(asked.call_count, 1)
+
+    def test_agent_accepts_a_page_without_openings(self):
+        answer = {"titles": "#roles a", "no_jobs": "p.empty", "steps": [], "jobs_seen": 0, "notes": "Not hiring."}
+        claude = lambda command, **kwargs: Mock(stdout=json.dumps({"is_error": False, "structured_output": answer, "total_cost_usd": 0.1}))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(jobwatch.subprocess, "run", side_effect=claude), \
+                patch.object(jobwatch, "run_recipe", return_value=([], 0, 0)), redirect_stderr(io.StringIO()):
+            result = jobwatch.write_recipe({"name": "Acme", "url": "https://acme.test/jobs"}, Mock(), "/chromium",
+                                           Path(tmp) / "acme.yml", 3, 1.0)
+            saved = yaml.safe_load((Path(tmp) / "acme.yml").read_text())
+        self.assertEqual(result, ([], 1, "0 jobs, $0.10. Not hiring."))
+        self.assertEqual(saved, {"titles": "#roles a", "no_jobs": "p.empty", "steps": []})
+
     def test_missing_listing_fails(self):
         page = Mock()
-        page.goto.side_effect = [Mock(status=404, ok=False)]
-        with self.assertRaisesRegex(ValueError, "404"):
+        page.goto.side_effect = [Mock(status=429, ok=False)]
+        page.url = "https://example.test/jobs?__cf_chl_rt_tk=long-token"
+        with self.assertRaisesRegex(ValueError, r"^HTTP 429 \(https://example.test/jobs\)$"):
             jobwatch.visit(page, "https://example.test/jobs")
 
     def test_ats_boards(self):

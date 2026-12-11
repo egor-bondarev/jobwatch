@@ -182,7 +182,8 @@ def embedded_board(request_url):
 def visit(page, url):
     response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
     if response and not response.ok:
-        raise ValueError(f"HTTP {response.status} ({page.url})")
+        # Without the query: a Cloudflare challenge adds a long token to it.
+        raise ValueError(f"HTTP {response.status} ({page.url.split('?')[0]})")
 
 
 MORE = re.compile(
@@ -356,8 +357,9 @@ def check_recipe(recipe, path):
         for step in steps
     ):
         raise ValueError(f"{path}: each step needs one of {', '.join(RECIPE_STEPS)} and a selector")
-    if not isinstance(recipe.get("expect_count", ""), str):
-        raise ValueError(f"{path}: expect_count must be a selector")
+    for field in ("expect_count", "no_jobs"):
+        if not isinstance(recipe.get(field, ""), str):
+            raise ValueError(f"{path}: {field} must be a selector")
     return recipe
 
 
@@ -406,6 +408,10 @@ def run_recipe(page, company, recipe, pattern):
                 gather()
                 if target.count() == count:
                     break
+    if "no_jobs" in recipe and not rows:
+        if not page.locator(recipe["no_jobs"]).first.is_visible():
+            raise ValueError(f"No jobs collected and no {recipe['no_jobs']}")
+        expected = 0
     listing = page.url
     jobs = {}
     for title, link in sorted(rows):
@@ -425,6 +431,7 @@ AGENT_SCHEMA = {
             "properties": {"action": {"enum": list(RECIPE_STEPS)}, "selector": {"type": "string"}},
             "required": ["action", "selector"],
         }},
+        "no_jobs": {"type": "string"},
         "jobs_seen": {"type": "integer"},
         "notes": {"type": "string"},
     },
@@ -447,6 +454,9 @@ sections, "load more" buttons, pagination or infinite scroll. Then describe it w
   - scroll_to_end: scroll to the last match until no more matches load (infinite scroll)
   Leave steps empty if the page shows every job at once.
 - expect_count: only if the page shows the total number of jobs, a selector for the element with that number.
+- no_jobs: only if the page says it has no openings right now, a selector for that message, for example
+  'p:has-text("No open roles right now")'. Then set jobs_seen to 0 and titles to the selector the job titles
+  would most likely have, for example the list the openings would appear in.
 - jobs_seen: how many jobs you counted after revealing everything.
 - notes: one or two sentences on how the page shows its jobs.
 
@@ -487,8 +497,9 @@ def agent_recipe(company, browser_path, budget, context):
     if result.get("is_error") or not isinstance(answer, dict):
         raise ValueError(f"Claude Code returned no recipe: {str(result.get('result') or result.get('subtype'))[:500]}")
     recipe = {"titles": answer.get("titles")}
-    if answer.get("expect_count"):
-        recipe["expect_count"] = answer["expect_count"]
+    for field in ("expect_count", "no_jobs"):
+        if answer.get(field):
+            recipe[field] = answer[field]
     recipe["steps"] = [{step["action"]: step["selector"]} for step in answer.get("steps", []) if isinstance(step, dict) and "action" in step]
     return recipe, answer.get("jobs_seen"), answer.get("notes", ""), result.get("total_cost_usd") or 0
 
@@ -530,7 +541,7 @@ def write_recipe(company, browser, browser_path, path, attempts, budget):
             check_recipe(recipe, "the proposed recipe")
             jobs, found, expected = run_recipe(page, company, recipe, re.compile(r"\S"))
             problem = (
-                "it collected no jobs" if not found
+                "it collected no jobs" if not found and expected != 0
                 else f"it collected {found} jobs but expect_count shows {expected}" if expected is not None and found != expected
                 else f"it collected {found} jobs but you counted {seen}" if isinstance(seen, int) and found < seen
                 else None
@@ -539,6 +550,9 @@ def write_recipe(company, browser, browser_path, path, attempts, budget):
             problem = str(exc).splitlines()[0]
         finally:
             page.close()
+        if problem and problem.startswith("HTTP "):
+            # The site refused the page, so another recipe would not help and more visits prolong a rate limit.
+            return None, attempt, f"{problem} (${spent:.2f})"
         if problem is None:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(yaml.safe_dump(recipe, sort_keys=False, allow_unicode=True))

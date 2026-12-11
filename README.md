@@ -31,6 +31,7 @@ When the automatic scan misses jobs on a site, describe how to reveal its full l
 ```yaml
 titles: .vacancy-card h3          # the job titles; required
 expect_count: '#vacancies-total'  # optional: an element with the total number of jobs
+no_jobs: 'p:has-text("No open roles")'  # optional: the message a page shows when it has no openings
 steps:                            # optional, run in order
   - click_each: '[role="tab"]'    # click every match once, such as department tabs
   - click_each: details > summary # or collapsed sections
@@ -38,7 +39,7 @@ steps:                            # optional, run in order
   - scroll_to_end: .vacancy-card  # scroll until no more cards load
 ```
 
-Selectors use [Playwright syntax](https://playwright.dev/docs/locators), so CSS and `:has-text()` both work. The scanner collects titles after the page loads and after every click or scroll. If `expect_count` is set and the recipe collects a different number of titles, the digest reports both numbers. A recipe that is invalid or that fails is reported as a failed check for that company.
+Selectors use [Playwright syntax](https://playwright.dev/docs/locators), so CSS and `:has-text()` both work. The scanner collects titles after the page loads and after every click or scroll. If `expect_count` is set and the recipe collects a different number of titles, the digest reports both numbers. If `no_jobs` is set, a page that shows that message has no openings; a page with neither titles nor the message fails the check. A recipe that is invalid or that fails is reported as a failed check for that company.
 
 ### Writing recipes with Claude Code
 
@@ -48,7 +49,7 @@ If [Claude Code](https://claude.com/claude-code) is installed and signed in, it 
 .venv/bin/jobwatch recipe "Acme Corp"
 ```
 
-Claude Code opens the company's page in a headless browser through the [Playwright MCP server](https://github.com/microsoft/playwright-mcp), which `npx` downloads on first use (Node.js 20 or later). It gets the browser tools and no others, so it cannot run commands or edit files. The scanner then tests the proposed recipe. It saves the recipe only if the recipe collects at least one job, matches `expect_count` when set, and finds at least as many jobs as Claude Code counted. Otherwise, the scanner tells Claude Code what went wrong and asks again, up to `--attempts` times (3 by default). Each attempt may spend up to `--budget` US dollars (2 by default). If the company already has a recipe, Claude Code is asked to fix it. Review the saved file before relying on it.
+Claude Code opens the company's page in a headless browser through the [Playwright MCP server](https://github.com/microsoft/playwright-mcp), which `npx` downloads on first use (Node.js 20 or later). It gets the browser tools and no others, so it cannot run commands or edit files. The scanner then tests the proposed recipe. It saves the recipe only if the recipe collects at least one job, or finds the page's no-openings message, matches `expect_count` when set, and finds at least as many jobs as Claude Code counted. Otherwise, the scanner tells Claude Code what went wrong and asks again, up to `--attempts` times (3 by default). If the site refuses the page with an HTTP error, such as a rate limit, the scanner stops without asking again. Each attempt may spend up to `--budget` US dollars (2 by default). If the company already has a recipe, Claude Code is asked to fix it. Review the saved file before relying on it.
 
 A scan can also ask Claude Code by itself. When `CLAUDE_CODE_OAUTH_TOKEN` (create one with `claude setup-token`) or `ANTHROPIC_API_KEY` is set and `claude` is installed, a scan that cannot confirm a company's job list asks for a recipe for that page, the same way as `jobwatch recipe`. It asks about each page once, whatever the outcome, and about at most five pages per scan. These recipes are saved in `agent-recipes` next to the state database; a recipe of the same name in the recipes directory takes precedence. The digest lists every request under **Вызовы ИИ**: whether a recipe was found, after how many attempts, and why not. A request is remembered only when the digest is delivered, so a dry run asks again.
 
@@ -74,7 +75,7 @@ JOBWATCH_ADMIN_PASSWORD=... TELEGRAM_BOT_TOKEN=... .venv/bin/jobwatch serve
 
 The page listens on `127.0.0.1:8090` by default; use `--host` and `--port` to change that. It asks for the password in `JOBWATCH_ADMIN_PASSWORD` (any user name) and does not start without one. It does not use HTTPS, so expose it only on a network you trust. The bot token is read from `TELEGRAM_BOT_TOKEN` and is never stored or shown on the page. To start from an existing configuration, paste the YAML file under **Импорт из YAML**; a `bot_token` in it is ignored.
 
-Scan times use the local time zone of the process, set by `TZ` in a container. If the admin was not running at a scheduled time, it scans once when it starts again. `/healthz` answers without a password.
+Scan times use the local time zone of the process, set by `TZ` in a container. If the admin was not running at a scheduled time, it scans once when it starts again. A scan still running at a scheduled time, such as one started from the page a minute earlier, counts for that time. `/healthz` answers without a password. Each request is logged to stderr as one line with the time, client address, method, path, status, and duration; headers, the query string, and form data are not logged.
 
 The page is built for a desktop browser in a light theme. Adding and deleting keyword and company rows, and searching and sorting the companies, need JavaScript; nothing changes until you save.
 
