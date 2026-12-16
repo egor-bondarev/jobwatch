@@ -36,6 +36,14 @@ Jobwatch asks Claude Code about each page only once. If no proposed recipe passe
 
 ## Try it
 
+To have an AI coding agent set it up with you, give it this prompt:
+
+```text
+Read AGENTS.md in https://github.com/egor-bondarev/jobwatch and help me set it up.
+```
+
+To do it yourself, follow the steps below.
+
 You need Python 3.11 or later. From the repository root:
 
 ```sh
@@ -104,6 +112,7 @@ Each push to `main` builds the Docker image, runs the tests inside it, and launc
 
 - [Scanning reference](docs/scanning.md): configuration, supported boards, recipes, the Claude Code integration, and change tracking
 - [Running Jobwatch](docs/deployment.md): Telegram, the web admin, environment variables, and Docker
+- [Instructions for AI agents](AGENTS.md): guided setup and rules for working on the code
 - [Admin design notes](DESIGN.md): palette, layout, and principles
 
 With the project open in Claude Code, `/jobwatch` runs a scan.

@@ -20,13 +20,36 @@ Telegram delivery, the web admin, scheduling, and Docker.
 
 ## Telegram
 
-Set the bot token in `TELEGRAM_BOT_TOKEN` or in `telegram.bot_token` in your local configuration. To use a different environment variable, put its name in `telegram.bot_token_env`. Set the chat ID in `TELEGRAM_CHAT_ID` or in `telegram.chat_id`.
+1. In Telegram, open [@BotFather](https://t.me/BotFather), send `/newbot`, and follow the prompts. It replies with the bot token. Anyone who has the token controls the bot, so keep it out of chats and Git.
+2. Open a chat with your new bot and press **Start**.
+3. In your terminal, run this command, paste the token, and press Enter. The token is not shown or saved in the shell history:
 
-Open a chat with the bot, press **Start**, and run the scan without `--dry-run`:
+   ```sh
+   read -rs TELEGRAM_BOT_TOKEN && export TELEGRAM_BOT_TOKEN
+   ```
 
-```sh
-.venv/bin/jobwatch scan
-```
+4. In the same terminal, print the IDs of the chats that wrote to the bot:
+
+   ```sh
+   curl -s "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/getUpdates" | grep -o '"chat":{"id":-\{0,1\}[0-9]*' | sort -u
+   ```
+
+   If nothing is printed, send the bot any message and run the command again.
+
+5. Put the number in `telegram.chat_id` in `jobwatch.local.yml`:
+
+   ```yaml
+   telegram:
+     chat_id: "123456789"
+   ```
+
+6. Run the scan in the same terminal:
+
+   ```sh
+   .venv/bin/jobwatch scan
+   ```
+
+You can also set the token in `telegram.bot_token`, or name a different environment variable in `telegram.bot_token_env`. `TELEGRAM_CHAT_ID` sets the chat ID when the configuration does not.
 
 Add `--debug` to receive PNG screenshots of the job list and each matching job that has its own page. For jobs without a separate page, the digest includes the exact title and a link to the list.
 
