@@ -21,7 +21,7 @@ jobs:
       - name: Build and test the release image
         run: |
           # Reuse layers from the last published image: a fresh runner otherwise rebuilds the 300 MB browser
-          # layer with a new digest on every release, and Acer downloads it again.
+          # layer with a new digest on every release, and the server downloads it again.
           docker build --platform linux/amd64 --label org.opencontainers.image.revision="$GITHUB_SHA" \
             --build-arg BUILDKIT_INLINE_CACHE=1 --cache-from "ghcr.io/${GITHUB_REPOSITORY,,}:main" -t jobwatch:release .
           docker run --rm -v "$PWD/tests:/app/tests:ro" --entrypoint python jobwatch:release -m unittest discover -s tests

@@ -510,7 +510,7 @@ def missing_delivery(config):
     """What stops the digest from reaching Telegram, in the owner's words."""
     missing = []
     if not os.environ.get("TELEGRAM_BOT_TOKEN"):
-        missing.append("не задан токен бота (TELEGRAM_BOT_TOKEN в jobwatch.env на Acer)")
+        missing.append("не задан токен бота (переменная окружения TELEGRAM_BOT_TOKEN)")
     if not str(config.get("telegram", {}).get("chat_id") or ""):
         missing.append("не указан ID чата в разделе Telegram")
     return missing
@@ -558,8 +558,8 @@ def page(db, scanner, notice=None, problems=(), draft=None):
         f'<span>{name}</span></label>'
         for index, name in enumerate(DAY_NAMES)
     )
-    token_line = ("Токен бота задан в jobwatch.env." if os.environ.get("TELEGRAM_BOT_TOKEN") else
-                  "Токен бота не задан: добавьте TELEGRAM_BOT_TOKEN в jobwatch.env на Acer, иначе дайджест не отправится.")
+    token_line = ("Токен бота задан в переменной окружения TELEGRAM_BOT_TOKEN." if os.environ.get("TELEGRAM_BOT_TOKEN") else
+                  "Токен бота не задан: добавьте переменную окружения TELEGRAM_BOT_TOKEN и перезапустите Jobwatch, иначе дайджест не отправится.")
     notice_html = f'<p class="notice" role="status">{e(notice)}</p>' if notice else ""
     problems_html = ("" if not problems else '<div class="problems" role="alert"><strong>Настройки не сохранены.</strong><ul>'
                      + "".join(f'<li><a href="#{field}">{e(message)}</a></li>' if field else f"<li>{e(message)}</li>"
@@ -604,7 +604,7 @@ def page(db, scanner, notice=None, problems=(), draft=None):
 
 <section class="block">
   <h2>Расписание</h2>
-  <p class="hint">Время по часам Acer. Если Acer был выключен в момент обхода, обход пройдёт, когда он включится.</p>
+  <p class="hint">Время по часам сервера. Если Jobwatch не работал в момент обхода, обход пройдёт после запуска.</p>
   <div class="schedule">
     <fieldset><legend>Дни обхода</legend><div class="days">{days}</div>{field_error("day_0", errors)}</fieldset>
     <label class="field">Время, через запятую

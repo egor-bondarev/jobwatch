@@ -7,7 +7,7 @@ companies:
   # - name: Example
   #   url: https://example.com/careers
   #   title_selector: a[href] h3
-keywords: [QA, SDET, Quality Assurance, Test Automation]
+keywords: [QA, SDET, Quality Assurance, Test Automation, Engineer]
 telegram:
   bot_token_env: TELEGRAM_BOT_TOKEN
   chat_id: ""  # or set TELEGRAM_CHAT_ID
