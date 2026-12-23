@@ -62,7 +62,8 @@ A dry run saves nothing, so every job is marked as new each time.
 
 - `jobwatch.py` holds the CLI, scanning, recipes, and delivery. `jobwatch_admin.py` holds the web admin and the schedule.
 - Run the tests with `.venv/bin/python -m unittest discover -s tests`. They need Chromium, but no accounts.
-- Text in the digest and the admin is in Russian. Code, comments, and documentation are in English.
+- Log with `event()` in `jobwatch.py`, never `print`. List a new event in [docs/deployment.md](docs/deployment.md#logs). Never log tokens, passwords, the chat ID, or the text of a `requests` exception, which holds the URL.
+- Text in the digest, the admin, and log messages is in Russian. Code, comments, and documentation are in English.
 - Read [DESIGN.md](DESIGN.md) before changing the admin's appearance.
 - To change the database, append a script to `SCHEMA` in `jobwatch.py`. Never edit an existing one.
 - When you change a command, an option, or the setup, update this file, `README.md`, and `docs/`.

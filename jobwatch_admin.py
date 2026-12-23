@@ -8,6 +8,7 @@ import base64
 import hmac
 import html
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -24,6 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 import yaml
 
 import jobwatch
+from jobwatch import event
 
 
 DAY_NAMES = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
@@ -68,6 +70,45 @@ def save_settings(db, config):
     db.commit()
 
 
+def settings_changes(old, new):
+    """What a save changed, for the log. The chat ID is private, so only the fact that it changed is told."""
+    was = {company["name"]: company for company in (old or {}).get("companies", [])}
+    now = {company["name"]: company for company in new["companies"]}
+    words, new_words = (old or {}).get("keywords", []), new["keywords"]
+    chat = lambda config: str((config or {}).get("telegram", {}).get("chat_id") or "")
+    changes = {
+        "companies_added": [f"{name} ({now[name]['url']})" for name in now if name not in was],
+        "companies_removed": [name for name in was if name not in now],
+        "companies_changed": [f"{name}: {was[name].get(key) or 'пусто'} → {now[name].get(key) or 'пусто'}"
+                              for name in now if name in was for key in ("url", "title_selector")
+                              if was[name].get(key) != now[name].get(key)],
+        "keywords_added": [word for word in new_words if word not in words],
+        "keywords_removed": [word for word in words if word not in new_words],
+        "schedule": schedule_text(new["schedule"]) if (old or {}).get("schedule") != new["schedule"] else None,
+        "chat_id_changed": chat(old) != chat(new) or None,
+    }
+    # shortcut: lists are cut to 50 entries, or one import could exceed Docker's 16 KB line; log one event per company if that hides too much.
+    return {key: value[:50] if isinstance(value, list) else value for key, value in changes.items() if value}
+
+
+def schedule_text(schedule):
+    return f"{', '.join(DAY_NAMES[day] for day in schedule['days'])} в {', '.join(schedule['times'])}"
+
+
+CHANGE_NAMES = {
+    "companies_added": "добавлены компании", "companies_removed": "удалены компании", "companies_changed": "изменены компании",
+    "keywords_added": "добавлены слова", "keywords_removed": "удалены слова", "schedule": "расписание",
+    "chat_id_changed": "изменён ID чата",
+}
+
+
+def log_settings(action, title, old, new):
+    changes = settings_changes(old, new)
+    told = [CHANGE_NAMES[key] + ("" if value is True else ": " + (", ".join(value) if isinstance(value, list) else value))
+            for key, value in changes.items()]
+    event(action, f"{title}: {'; '.join(told) or 'без изменений'}", changes=changes or None)
+
+
 def slots(schedule, now, days):
     """Scheduled moments from `days` days before now to `days` days after, in local time."""
     local = now.astimezone()
@@ -110,7 +151,7 @@ class Scanner:
     def running(self):
         return self.process is not None and self.returncode is None
 
-    def start(self, config):
+    def start(self, config, trigger="manual"):
         with self.lock:
             if self.running:
                 return False
@@ -123,19 +164,39 @@ class Scanner:
                 [sys.executable, "-m", "jobwatch", "scan", "--config", file.name,
                  "--db", str(self.db_path), "--recipes", str(self.recipes)],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                env={**os.environ, "JOBWATCH_SCAN_ID": f"{self.started:%Y%m%dT%H%M%SZ}", "JOBWATCH_SCAN_TRIGGER": trigger},
             )
             threading.Thread(target=self._follow, args=(self.process, file.name), daemon=True).start()
             return True
 
     def _follow(self, process, config_path):
         for line in process.stdout:
-            sys.stderr.write(line)
-            self.output = (self.output + line)[-6000:]
+            self.output = (self.output + self._pass_on(line))[-6000:]
         returncode = process.wait()
+        event("scan.exited", f"Процесс обхода завершён с кодом {returncode}", logging.WARNING if returncode else logging.INFO,
+              scan={"id": f"{self.started:%Y%m%dT%H%M%SZ}"} if self.started else None, returncode=returncode)
         os.unlink(config_path)
         # A slot that passed while this scan ran is covered by it, so the scan is not repeated right after.
         self.finished = self.last_attempt = datetime.now(timezone.utc)
         self.returncode = returncode
+
+
+    @staticmethod
+    def _pass_on(line):
+        """Log one line of the scan's output and return what the page shows of it: as JSON, only the problems."""
+        if not jobwatch.json_logs():
+            sys.stderr.write(line)
+            return line
+        try:
+            record = json.loads(line)
+            level, message = record["log.level"], record["message"]
+        except (ValueError, KeyError, TypeError):
+            # Printed around the logger, by Chromium or the interpreter: wrapped, so the log stays JSON.
+            if line.strip():
+                event("scan.output", line.rstrip(), logging.WARNING)
+            return line
+        sys.stderr.write(line)
+        return "" if level == "info" else message + "\n"
 
 
 def due(config, saved, last_attempt, now):
@@ -147,16 +208,32 @@ def due(config, saved, last_attempt, now):
     return bool(slot) and slot > max(filter(None, [saved, last_attempt]))
 
 
+def run_due_scan(db_path, scanner, skipped=None):
+    """Start the scan if a slot is due. Returns the slot last logged as skipped, so each is logged once."""
+    with closing(jobwatch.open_db(db_path)) as db:
+        config, saved = load_settings(db)
+    now = datetime.now(timezone.utc)
+    if not due(config, saved, scanner.last_attempt, now):
+        return skipped
+    # Without a token or chat the digest cannot go out; the page says what is missing.
+    missing = missing_delivery(config)
+    if not missing and scanner.start(config, "schedule"):
+        return skipped
+    slot = latest_slot(config["schedule"], now)
+    if slot != skipped:
+        reason = "; ".join(missing) or "уже идёт другой обход"
+        event("schedule.skipped", f"Обход по расписанию на {when(slot)} не запущен: {reason}",
+              logging.WARNING if missing else logging.INFO, slot=slot.isoformat(), reason=reason)
+    return slot
+
+
 def schedule_loop(db_path, scanner, interval=30):
+    skipped = None
     while True:
         try:
-            with closing(jobwatch.open_db(db_path)) as db:
-                config, saved = load_settings(db)
-            # Without a token or chat the digest cannot go out; the page says what is missing.
-            if due(config, saved, scanner.last_attempt, datetime.now(timezone.utc)) and not missing_delivery(config):
-                scanner.start(config)
+            skipped = run_due_scan(db_path, scanner, skipped)
         except (OSError, ValueError, sqlite3.Error) as exc:
-            print(f"Schedule check failed: {exc}", file=sys.stderr)
+            event("schedule.failed", f"Проверка расписания не удалась: {exc}", logging.ERROR)
         time.sleep(interval)
 
 
@@ -640,10 +717,12 @@ class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         started, self.status = time.monotonic(), None
         super().handle_one_request()
-        if self.status is not None:
-            # One line per request: no headers or form data, so neither the password nor the settings get logged.
-            print(f"{datetime.now().astimezone():%Y-%m-%d %H:%M:%S} {self.client_address[0]} {self.command} "
-                  f"{urlsplit(self.path).path} {self.status} {(time.monotonic() - started) * 1000:.0f} ms", file=sys.stderr)
+        path = urlsplit(self.path).path if self.status is not None else None
+        # Successful health checks are noise. No headers, query or form data, so the password cannot get logged.
+        if path is not None and not (path == "/healthz" and self.status == 200):
+            event("http.request", f"{self.command} {path} {self.status}", started=started, ecs={
+                "http.request.method": self.command, "url.path": path, "http.response.status_code": self.status,
+                "client.ip": self.client_address[0], "event.outcome": "failure" if self.status >= 400 else "success"})
 
     def log_request(self, code="-", size="-"):
         self.status = int(code)
@@ -659,6 +738,9 @@ class Handler(BaseHTTPRequestHandler):
             given = ""
         if header.startswith("Basic ") and hmac.compare_digest(given.encode(), self.password.encode()):
             return True
+        if header:  # a browser's first request comes without a password, that is not an attempt
+            event("auth.failed", "Вход в админку отклонён: неверный пароль", logging.WARNING, ecs={
+                "client.ip": self.client_address[0], "event.outcome": "failure"})
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="Jobwatch", charset="UTF-8"')
         self.end_headers()
@@ -701,6 +783,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized():
             return
         if not self.same_origin():
+            event("request.cross_site", f"Отклонён запрос с чужого сайта: POST {urlsplit(self.path).path}", logging.WARNING, ecs={
+                "client.ip": self.client_address[0], "event.outcome": "failure"})
             return self.send_error(403, "Cross-site request")
         length = int(self.headers.get("Content-Length") or 0)
         if length > 1_000_000:
@@ -709,28 +793,43 @@ class Handler(BaseHTTPRequestHandler):
         with closing(jobwatch.open_db(self.db_path)) as db:
             config, _ = load_settings(db)
             if self.path == "/scan":
-                if not config or missing_delivery(config):
-                    return self.redirect("")
-                return self.redirect("" if self.scanner.start(config) else "busy")
+                missing = missing_delivery(config) if config else ["настройки не заданы"]
+                started = not missing and self.scanner.start(config)
+                reason = None if started else "; ".join(missing) or "уже идёт другой обход"
+                event("scan.requested", "Обход запущен кнопкой" if started else f"Обход кнопкой не запущен: {reason}",
+                      logging.INFO if started else logging.WARNING, accepted=started, reason=reason)
+                return self.redirect("" if started or missing else "busy")
             if self.path == "/settings":
                 draft, problems = parse_form(form, config or {})
                 if not problems:
                     save_settings(db, draft)
+                    log_settings("settings.saved", "Настройки сохранены", config, draft)
                     return self.redirect("saved")
+                event("settings.rejected", "Настройки не сохранены: " + " ".join(text for _, text in problems[:50]),
+                      logging.WARNING, fields=[field for field, _ in problems[:50]])
                 return self.send_page(page(db, self.scanner, problems=problems, draft=draft), 400)
             if self.path == "/import":
                 try:
                     imported, had_token = import_yaml(form.get("yaml", [""])[0], config or {})
                     save_settings(db, imported)
                 except (ValueError, yaml.YAMLError) as exc:
+                    # A YAML error quotes the line it is about, which may hold the bot token.
+                    problem = type(exc).__name__ if isinstance(exc, yaml.YAMLError) else str(exc)
+                    event("settings.import_rejected", f"YAML не загружен: {problem}", logging.WARNING, problem=problem)
                     return self.send_page(page(db, self.scanner, problems=[(None,
                         "YAML не загружен: нужны companies (название и адрес у каждой) и keywords. "
                         f"Подробности: {exc}")]), 400)
+                log_settings("settings.imported", "Настройки загружены из YAML", config, imported)
                 if had_token:
                     return self.send_page(page(db, self.scanner, notice=(
                         NOTICES["imported"] + " Токен бота из YAML не сохранён: задайте его в jobwatch.env.")))
                 return self.redirect("imported")
         self.send_error(404)
+
+
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        event("http.failed", "Ошибка при обработке запроса", logging.ERROR, exc_info=True, ecs={"client.ip": client_address[0]})
 
 
 def serve(args):
@@ -740,6 +839,11 @@ def serve(args):
     scanner = Scanner(args.db, args.recipes)
     Handler.db_path, Handler.scanner, Handler.password = args.db, scanner, password
     threading.Thread(target=schedule_loop, args=(args.db, scanner), daemon=True).start()
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"Jobwatch admin on http://{args.host}:{args.port}", file=sys.stderr)
+    server = Server((args.host, args.port), Handler)
+    with closing(jobwatch.open_db(args.db)) as db:
+        config, _ = load_settings(db)
+    upcoming = next_slot(config["schedule"], datetime.now(timezone.utc)) if config else None
+    agent = bool(os.getenv("CLAUDE_CODE_OAUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY"))
+    event("admin.started", f"Jobwatch admin on http://{args.host}:{args.port}, следующий обход: {when(upcoming) if upcoming else 'не задан'}",
+          next_scan=upcoming and upcoming.isoformat(), telegram_token=bool(os.getenv("TELEGRAM_BOT_TOKEN")), agent_token=agent)
     server.serve_forever()

@@ -1,6 +1,7 @@
 import argparse
 import html
 import json
+import logging
 import os
 import re
 import shlex
@@ -14,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urldefrag, urljoin, urlsplit
 
+import ecs_logging
 import requests
 import yaml
 from playwright.sync_api import Error as BrowserError, sync_playwright
@@ -21,6 +23,38 @@ from playwright.sync_api import Error as BrowserError, sync_playwright
 
 def web_url(value):
     return isinstance(value, str) and urlsplit(value).scheme in {"http", "https"} and bool(urlsplit(value).hostname)
+
+
+log = logging.getLogger("jobwatch")
+SCAN = {}  # the scan this process runs, added to each of its events
+
+
+class JsonFormatter(ecs_logging.StdlibFormatter):
+    def format(self, record):
+        # Cyrillic as is: escaped, one digest message would exceed the 16 KB at which Docker splits a line.
+        return json.dumps(json.loads(super().format(record)), ensure_ascii=False)
+
+
+def json_logs():
+    return os.getenv("JOBWATCH_LOG") == "json"
+
+
+def setup_logging():
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        JsonFormatter(extra={"service.name": "jobwatch"}, exclude_fields=["process", "log.original", "log.origin", "log.logger"])
+        if json_logs() else logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+
+
+def event(action, message, level=logging.INFO, started=None, ecs=None, exc_info=None, **fields):
+    """Log one event. `fields` go under jobwatch.*, `ecs` holds standard ECS fields, `started` is a time.monotonic()."""
+    extra = {"event.action": action, "event.outcome": "failure" if level >= logging.ERROR else "success", **(ecs or {})}
+    if started is not None:
+        extra["event.duration"] = int((time.monotonic() - started) * 1e9)  # nanoseconds, as ECS defines it
+    extra |= {f"jobwatch.{key}": value for key, value in {**SCAN, **fields}.items() if value is not None}
+    log.log(level, message, extra=extra, exc_info=exc_info)
 
 
 def load_config(path=None):
@@ -95,13 +129,19 @@ def open_db(path):
     return db
 
 
+def request_problem(exc):
+    """Why a request failed, without the exception's text: it holds the URL, and Telegram's has the bot token."""
+    response = getattr(exc, "response", None)
+    return f"HTTP {response.status_code}" if response is not None else type(exc).__name__
+
+
 def get_json(url, payload=None):
     try:
         response = requests.post(url, json=payload, timeout=30) if payload is not None else requests.get(url, timeout=30)
         response.raise_for_status()
         return response.json()
-    except (requests.RequestException, ValueError):
-        raise ValueError(f"ATS API request failed ({url})") from None
+    except (requests.RequestException, ValueError) as exc:
+        raise ValueError(f"ATS API request failed: {request_problem(exc)} ({url})") from None
 
 
 PEOPLEFORCE_JOB = re.compile(r'<a\b[^>]*\bhref="(/careers/v/\d+[^"]*)"[^>]*>(.*?)</a>', re.S)
@@ -128,8 +168,8 @@ def ats_jobs(url):
                 try:
                     response = requests.get(f"https://{host}/careers", params={"page": number}, timeout=30)
                     response.raise_for_status()
-                except requests.RequestException:
-                    raise ValueError(f"ATS page request failed (https://{host}/careers)") from None
+                except requests.RequestException as exc:
+                    raise ValueError(f"ATS page request failed: {request_problem(exc)} (https://{host}/careers)") from None
                 links = {f"https://{host}{href}": html.unescape(re.sub(r"<[^>]+>", "", title)).strip()
                          for href, title in PEOPLEFORCE_JOB.findall(response.text)}
                 if links.keys() <= jobs.keys():
@@ -533,7 +573,9 @@ def write_recipe(company, browser, browser_path, path, attempts, budget):
     context = f"\nThe current recipe no longer works; fix it:\n{path.read_text()}" if path.is_file() else ""
     spent, problem = 0, None
     for attempt in range(1, attempts + 1):
-        print(f"Attempt {attempt}: asking Claude Code to explore {company['url']}", file=sys.stderr)
+        started = time.monotonic()
+        event("agent.attempt.started", f"{company['name']}: Claude Code изучает {company['url']}, попытка {attempt}",
+              company=company["name"], url=company["url"], attempt=attempt)
         recipe, seen, notes, cost = agent_recipe(company, browser_path, budget, context)
         spent += cost
         page = browser.new_page()
@@ -550,6 +592,9 @@ def write_recipe(company, browser, browser_path, path, attempts, budget):
             problem = str(exc).splitlines()[0]
         finally:
             page.close()
+        event("agent.attempt.finished", f"{company['name']}: попытка {attempt}, " + (f"рецепт отклонён: {problem}" if problem else "рецепт принят"),
+              logging.WARNING if problem else logging.INFO, started, company=company["name"], url=company["url"],
+              attempt=attempt, accepted=problem is None, problem=problem, cost_usd=cost)
         if problem and problem.startswith("HTTP "):
             # The site refused the page, so another recipe would not help and more visits prolong a rate limit.
             return None, attempt, f"{problem} (${spent:.2f})"
@@ -557,7 +602,6 @@ def write_recipe(company, browser, browser_path, path, attempts, budget):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(yaml.safe_dump(recipe, sort_keys=False, allow_unicode=True))
             return jobs, attempt, f"{found} jobs, ${spent:.2f}. {notes}"
-        print(f"Attempt {attempt}: rejected, {problem}", file=sys.stderr)
         context += f"\nA previous attempt proposed this recipe:\n{yaml.safe_dump(recipe, sort_keys=False)}Testing it failed: {problem}.\n"
     return None, attempts, f"{problem} (${spent:.2f})"
 
@@ -568,8 +612,8 @@ def telegram_call(token, method, data, files=None):
         if response.ok and response.json().get("ok"):
             return
         raise ValueError(f"Telegram {method}: HTTP {response.status_code}")
-    except requests.RequestException:
-        raise ValueError(f"Telegram {method}: request failed") from None
+    except requests.RequestException as exc:
+        raise ValueError(f"Telegram {method}: {request_problem(exc)}") from None
 
 
 def digest_text(found_jobs, notes, agent_notes=()):
@@ -593,7 +637,45 @@ def digest_text(found_jobs, notes, agent_notes=()):
     return "\n\n".join(sections) or "Подходящих вакансий нет."
 
 
+def digest_parts(digest):
+    """Cut a digest into Telegram messages, between companies or else between lines, so no HTML tag is split."""
+    parts = []
+    while digest:
+        cut = len(digest) if len(digest) <= 4000 else digest.rfind("\n\n", 0, 4000)
+        if cut <= 0:
+            cut = digest.rfind("\n", 0, 4000)
+        if cut <= 0:
+            cut = 4000
+        parts.append(digest[:cut])
+        digest = digest[cut:].lstrip("\n")
+    return parts
+
+
+def send_digest(token, chat, digest):
+    """Send the digest and log every message with its text, those not sent included: the log is then their only copy."""
+    problem = None
+    parts = digest_parts(digest)
+    for number, part in enumerate(parts, 1):
+        started = time.monotonic()
+        attempted = problem is None
+        if attempted:
+            try:
+                telegram_call(token, "sendMessage", {"chat_id": chat, "text": part, "parse_mode": "HTML",
+                                                     "disable_web_page_preview": True})
+            except ValueError as exc:
+                problem = exc
+        event("digest.part", f"Отчёт, сообщение {number} из {len(parts)}: "
+              + ("доставлено" if problem is None else f"не доставлено, {problem}" if attempted else "не отправлялось"),
+              logging.ERROR if problem else logging.INFO, started,
+              digest={"text": part, "part": number, "parts": len(parts)}, problem=problem and str(problem))
+    if problem:
+        raise problem
+
+
 def scan(args):
+    started = time.monotonic()
+    SCAN["scan"] = {"id": os.getenv("JOBWATCH_SCAN_ID") or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+                    "trigger": os.getenv("JOBWATCH_SCAN_TRIGGER", "cli")}
     config = load_config(args.config)
     telegram = config.get("telegram", {})
     token = telegram.get("bot_token") or os.getenv(telegram.get("bot_token_env", "TELEGRAM_BOT_TOKEN"))
@@ -603,17 +685,19 @@ def scan(args):
     words = "|".join(re.escape(word.strip()) for word in config["keywords"])
     pattern = re.compile(rf"(?<!\w)(?:{words})(?!\w)", re.I)
     entries, found_jobs, pictures, agent_notes = [], [], [], []
-    failed = False
+    failed, errors = False, 0
     agent_recipes = Path(args.db).parent / "agent-recipes"
     # The agent runs only where it was given an account; the CLI alone is not enough.
     agent_ready = shutil.which(os.getenv("JOBWATCH_CLAUDE", "claude")) and (
         os.getenv("CLAUDE_CODE_OAUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY"))
+    event("scan.started", f"Обход начат: компаний {len(config['companies'])}", companies=len(config["companies"]), dry_run=args.dry_run)
     with TemporaryDirectory() as temp, closing(open_db(args.db)) as db, sync_playwright() as playwright:
         run = db.execute("INSERT INTO runs (started_at) VALUES (datetime('now'))").lastrowid
         browser = playwright.chromium.launch()
         for company in config["companies"]:
             name = company["name"]
             page = browser.new_page()
+            checked, noted, agent_skipped = time.monotonic(), len(entries), None
             try:
                 def capture(caption):
                     path = Path(temp) / f"{len(pictures)}.png"
@@ -649,9 +733,11 @@ def scan(args):
                         db.execute("INSERT OR REPLACE INTO boards VALUES (?, ?, ?)", (name, company["url"], embedded))
                         source, found, verified = "ats", len(listed), True
                         jobs = [(title, url, True) for title, url in listed if pattern.search(title)]
-                    elif not verified and agent_ready and len(agent_notes) < AGENT_SITES_PER_RUN and not db.execute(
-                        "SELECT 1 FROM agent_runs WHERE company = ? AND url = ?", (name, company["url"])
-                    ).fetchone():
+                    elif not verified:
+                        asked = db.execute("SELECT 1 FROM agent_runs WHERE company = ? AND url = ?", (name, company["url"])).fetchone()
+                        agent_skipped = ("no_account" if not agent_ready else "already_asked" if asked
+                                         else "scan_limit" if len(agent_notes) >= AGENT_SITES_PER_RUN else None)
+                    if not embedded and not verified and not agent_skipped:
                         try:
                             listed, attempts, outcome = write_recipe(
                                 company, browser, playwright.chromium.executable_path, recipe_path(agent_recipes, name),
@@ -661,6 +747,9 @@ def scan(args):
                         # shortcut: kept only when the run is delivered, so a dry run asks again; commit separately if that costs too much.
                         db.execute("INSERT INTO agent_runs VALUES (?, ?, ?, ?, ?, ?)",
                                    (run, name, company["url"], listed is not None, attempts, outcome))
+                        event("agent.finished", f"{name}: рецепт {'не подобран' if listed is None else 'подобран'}, попыток {attempts}. {outcome}",
+                              logging.WARNING if listed is None else logging.INFO, company=name, url=company["url"],
+                              saved=listed is not None, attempts=attempts, result=outcome)
                         if listed is None:
                             agent_notes.append(f"{name} — рецепт не подобран, попыток: {attempts}. {outcome[:200]}")
                         else:
@@ -676,6 +765,12 @@ def scan(args):
                 # A new source counts differently: a recipe sees only jobs, the page guess every link.
                 if previous and previous[1] == source and found < previous[0] / 2:
                     entries.append(f"{name} — проверьте источник: было {previous[0]} позиций, стало {found}")
+                changed = previous[1] if previous and previous[1] != source else None
+                problems = [entry.removeprefix(f"{name} — ") for entry in entries[noted:]]
+                event("company.checked", "; ".join([f"{name}: найдено {found}, подошло {len(jobs)}", *problems]),
+                      logging.WARNING if problems else logging.INFO, checked, company=name, url=company["url"], source=source,
+                      previous_source=changed, found=found, matched=len(jobs), verified=verified,
+                      agent_skipped=agent_skipped, problem="; ".join(problems) or None)
                 for title, url, _ in jobs:
                     new = db.execute("INSERT OR IGNORE INTO jobs VALUES (?, ?, ?, ?, ?)", (name, title, url, run, run)).rowcount
                     db.execute("UPDATE jobs SET last_run = ? WHERE company = ? AND title = ? AND url = ?", (run, name, title, url))
@@ -689,10 +784,13 @@ def scan(args):
                                 visit(page, url)
                                 capture(f"{name} — {title}")
                             except (BrowserError, ValueError) as exc:
-                                print(f"{name} — {title}: {exc}", file=sys.stderr)
+                                event("job.capture", f"{name}, {title}: снимок не сделан, {str(exc).splitlines()[0]}",
+                                      logging.ERROR, company=name, url=url, problem=str(exc))
                                 failed = True
             except (BrowserError, ValueError) as exc:
-                print(f"{name}: {exc}", file=sys.stderr)
+                event("company.checked", f"{name}: ошибка проверки, {str(exc).splitlines()[0]}", logging.ERROR, checked,
+                      company=name, url=company["url"], problem=str(exc))
+                errors += 1
                 db.execute("INSERT INTO checks (run_id, company, error) VALUES (?, ?, ?)", (run, name, str(exc)))
                 entries.append(f"{name} — ошибка проверки")
                 failed = True
@@ -700,24 +798,20 @@ def scan(args):
                 page.close()
         browser.close()
         digest = digest_text(found_jobs, entries, agent_notes)
-        print(digest)
+        if args.dry_run or not json_logs():  # as JSON, the digest is in the digest.part events
+            print(digest)
         if not args.dry_run:
-            while digest:
-                # Cut between companies, or else between lines, so no HTML tag is split across messages.
-                cut = len(digest) if len(digest) <= 4000 else digest.rfind("\n\n", 0, 4000)
-                if cut <= 0:
-                    cut = digest.rfind("\n", 0, 4000)
-                if cut <= 0:
-                    cut = 4000
-                telegram_call(token, "sendMessage", {"chat_id": chat, "text": digest[:cut], "parse_mode": "HTML",
-                                                     "disable_web_page_preview": True})
-                digest = digest[cut:].lstrip("\n")
+            send_digest(token, chat, digest)
             for caption, path in pictures:
                 with path.open("rb") as image:
                     telegram_call(token, "sendDocument", {"chat_id": chat, "caption": caption[:1024]}, {"document": image})
             # Saved only after delivery, so a dry run or a failed send keeps the jobs marked as new.
             db.execute("UPDATE runs SET finished_at = datetime('now'), failed = ? WHERE id = ?", (failed, run))
             db.commit()
+    fresh = sum(new for new, *_ in found_jobs)
+    event("scan.finished", f"Обход закончен: компаний {len(config['companies'])}, ошибок {errors}, "
+          f"новых вакансий {fresh}, повторных {len(found_jobs) - fresh}", logging.WARNING if failed else logging.INFO, started,
+          companies=len(config["companies"]), errors=errors, new=fresh, seen=len(found_jobs) - fresh, dry_run=args.dry_run)
     return int(failed)
 
 
@@ -741,14 +835,18 @@ def main():
     admin.add_argument("--recipes", default="recipes", help="Directory of per-company recipe files (default: recipes)")
     admin.add_argument("--host", default="127.0.0.1", help="Address to listen on (default: 127.0.0.1)")
     admin.add_argument("--port", type=int, default=8090, help="Port to listen on (default: 8090)")
+    args = parser.parse_args()
+    setup_logging()
     try:
-        args = parser.parse_args()
         if args.command == "serve":
             import jobwatch_admin
             return jobwatch_admin.serve(args)
         return make_recipe(args) if args.command == "recipe" else scan(args)
     except (ValueError, OSError, BrowserError, yaml.YAMLError, sqlite3.Error) as exc:
-        print(exc, file=sys.stderr)
+        event("command.failed", str(exc), logging.ERROR)
+        return 1
+    except Exception as exc:
+        event("command.failed", f"{type(exc).__name__}: {exc}", logging.CRITICAL, exc_info=True)
         return 1
 
 

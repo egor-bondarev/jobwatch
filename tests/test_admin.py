@@ -134,17 +134,69 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.post("/scan", {}, origin="http://evil.test").status_code, 403)
 
     def test_requests_are_logged_without_secrets(self):
-        log = io.StringIO()
-        with redirect_stderr(log):
+        with self.assertLogs("jobwatch") as logged:
             requests.get(self.url + "/?done=saved", auth=("owner", "pw"), timeout=5)
+            requests.get(self.url + "/healthz", timeout=5)
+            requests.get(self.url + "/", timeout=5)
+            requests.get(self.url + "/", auth=("owner", "wrong-pw"), timeout=5)
             self.post("/settings", {"chat_id": "secret-chat"}, origin="http://evil.test")
-            requests.get(self.url + "/missing", auth=("owner", "pw"), timeout=5)
             time.sleep(0.1)  # the server thread writes its line after the response
-        lines = log.getvalue().splitlines()
-        self.assertEqual([line.split(" ", 3)[3].rsplit(" ", 2)[0] for line in lines],
-                         ["GET / 200", "POST /settings 403", "GET /missing 404"])
-        self.assertNotIn("secret-chat", log.getvalue())
-        self.assertNotIn("pw", log.getvalue())
+        self.assertEqual([(r.__dict__["event.action"], r.__dict__.get("http.response.status_code")) for r in logged.records], [
+            ("http.request", 200), ("http.request", 401), ("auth.failed", None), ("http.request", 401),
+            ("request.cross_site", None), ("http.request", 403)])
+        everything = str([record.__dict__ for record in logged.records])
+        for secret in ("secret-chat", "pw", "Basic", "done=saved"):
+            self.assertNotIn(secret, everything)
+
+    def test_owner_actions_are_logged(self):
+        form = {"name": "Linear", "url": "https://jobs.ashbyhq.com/linear", "selector": "", "keyword": "QA",
+                "times": "09:00", "day": "0", "chat_id": "secret-chat"}
+        broken = "companies: [\ntelegram: {bot_token: 'secret-token'"
+        with self.assertLogs("jobwatch") as logged, patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), \
+                patch.object(self.scanner, "start", side_effect=[True, False]):
+            self.post("/settings", form)
+            self.post("/settings", {**form, "url": "https://linear.app/careers", "keyword": ["QA", "SDET"]})
+            self.post("/settings", {**form, "url": "linear.app"})
+            self.assertEqual(self.post("/import", {"yaml": broken}).status_code, 400)
+            self.post("/scan", {})
+            self.assertEqual(self.post("/scan", {}).headers["Location"], "/?done=busy")
+        actions = [record for record in logged.records if record.__dict__["event.action"] != "http.request"]
+        self.assertEqual([record.__dict__["event.action"] for record in actions], [
+            "settings.saved", "settings.saved", "settings.rejected", "settings.import_rejected", "scan.requested", "scan.requested"])
+        first, second = (record.__dict__["jobwatch.changes"] for record in actions[:2])
+        self.assertEqual(first, {"companies_added": ["Linear (https://jobs.ashbyhq.com/linear)"], "keywords_added": ["QA"],
+                                 "schedule": "Пн в 09:00", "chat_id_changed": True})
+        self.assertEqual(second, {"companies_changed": ["Linear: https://jobs.ashbyhq.com/linear → https://linear.app/careers"],
+                                  "keywords_added": ["SDET"]})
+        self.assertEqual([record.__dict__["jobwatch.accepted"] for record in actions[4:]], [True, False])
+        everything = str([record.__dict__ for record in logged.records])
+        self.assertNotIn("secret-chat", everything)
+        self.assertNotIn("secret-token", everything)
+
+    def test_skipped_slot_is_logged_once(self):
+        with closing(jobwatch.open_db(self.db_path)) as db:
+            admin.save_settings(db, {**CONFIG, "schedule": {"times": ["00:00"], "days": list(range(7))}, "telegram": {"chat_id": "1"}})
+            db.execute("UPDATE settings SET saved_at = '2026-01-01 00:00:00'")
+            db.commit()
+        with self.assertLogs("jobwatch") as logged, patch.dict("os.environ", TELEGRAM_BOT_TOKEN=""):
+            skipped = admin.run_due_scan(self.db_path, self.scanner)
+            self.assertEqual(admin.run_due_scan(self.db_path, self.scanner, skipped), skipped)
+        self.assertEqual(len(logged.records), 1)
+        self.assertIn("не задан токен бота", logged.output[0])
+        with patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), patch.object(self.scanner, "start", return_value=True) as start:
+            admin.run_due_scan(self.db_path, self.scanner, skipped)
+        self.assertEqual(start.call_args.args[1], "schedule")
+
+    def test_scan_output_stays_json_and_the_page_shows_only_problems(self):
+        lines = ['{"log.level":"info","message":"Обход начат"}\n', '{"log.level":"error","message":"Gett: ошибка проверки"}\n',
+                 "Segmentation fault\n", "\n"]
+        written = io.StringIO()
+        with patch.dict("os.environ", JOBWATCH_LOG="json"), redirect_stderr(written), patch.object(admin.os, "unlink"), \
+                self.assertLogs("jobwatch") as logged:
+            self.scanner._follow(Mock(stdout=lines, wait=Mock(return_value=1)), "config.json")
+        self.assertEqual(written.getvalue(), "".join(lines[:2]))
+        self.assertEqual([record.getMessage() for record in logged.records], ["Segmentation fault", "Процесс обхода завершён с кодом 1"])
+        self.assertEqual(self.scanner.output, "Gett: ошибка проверки\nSegmentation fault\n\n")
 
     def test_results_open_on_their_own_page_with_problems_first(self):
         get = lambda path: requests.get(self.url + path, auth=("owner", "pw"), timeout=5).text

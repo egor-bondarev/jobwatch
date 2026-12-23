@@ -1,6 +1,7 @@
 import argparse
 import io
 import json
+import logging
 import re
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import requests
 import yaml
 
 import jobwatch
@@ -49,6 +51,55 @@ telegram: {chat_id: 123}
                                  + link("https://example.test/jobs", "QA Analyst") + "\n\n<b>Источники</b>\nOffline — ошибка проверки")
                 self.assertEqual(digest.args[2]["parse_mode"], "HTML")
                 self.assertEqual([listing.args[1], detail.args[1]], ["sendDocument", "sendDocument"])
+
+    def test_scan_events_tell_what_happened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            config.write_text("""companies:
+  - {name: Offline, url: 'https://offline.test'}
+  - {name: Example, url: 'https://jobs.lever.co/example'}
+keywords: [QA]
+telegram: {chat_id: 123}
+""")
+            args = argparse.Namespace(config=config, dry_run=False, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            boards = [ValueError("ATS API request failed: HTTP 503 (https://offline.test)"), [("QA Lead", "https://e.test/1"), ("Designer", "https://e.test/2")]]
+            with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "ats_jobs", side_effect=boards), \
+                    patch.object(jobwatch, "telegram_call", side_effect=ValueError("Telegram sendMessage: ConnectTimeout")), \
+                    patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test", JOBWATCH_LOG="json", JOBWATCH_SCAN_ID="S1", JOBWATCH_SCAN_TRIGGER="schedule"), \
+                    self.assertLogs("jobwatch") as logged, redirect_stdout(io.StringIO()) as out, self.assertRaisesRegex(ValueError, "ConnectTimeout"):
+                jobwatch.scan(args)
+        started, offline, example, part = records = [record.__dict__ for record in logged.records]
+        self.assertEqual({tuple(record["jobwatch.scan"].values()) for record in records}, {("S1", "schedule")})
+        self.assertEqual([record["event.action"] for record in records], ["scan.started", "company.checked", "company.checked", "digest.part"])
+        self.assertEqual((offline["levelname"], offline["event.outcome"]), ("ERROR", "failure"))
+        self.assertIn("HTTP 503", offline["jobwatch.problem"])
+        self.assertEqual((example["jobwatch.source"], example["jobwatch.found"], example["jobwatch.matched"]), ("ats", 2, 1))
+        # Nothing was delivered or saved, so the log keeps the digest.
+        self.assertIn("QA Lead", part["jobwatch.digest"]["text"])
+        self.assertEqual(part["event.outcome"], "failure")
+        self.assertEqual(out.getvalue(), "")
+
+    def test_json_line_keeps_cyrillic_and_fits_a_docker_line(self):
+        out = io.StringIO()
+        with redirect_stderr(out), patch.dict("os.environ", JOBWATCH_LOG="json"), patch.object(jobwatch, "log", logging.Logger("test")), \
+                patch.dict(jobwatch.SCAN, {"scan": {"id": "S1"}}, clear=True):
+            jobwatch.setup_logging()
+            jobwatch.event("digest.part", "Отчёт", digest={"text": "Ж" * 4000}, found=2, problem=None)
+        line = out.getvalue()
+        record = json.loads(line)
+        self.assertLess(len(line.encode()), 16 * 1024)
+        self.assertEqual(line.count("\n"), 1)
+        self.assertEqual((record["message"], record["log.level"], record["service"]["name"], record["event"]["action"]),
+                         ("Отчёт", "info", "jobwatch", "digest.part"))
+        self.assertEqual(record["jobwatch"], {"scan": {"id": "S1"}, "digest": {"text": "Ж" * 4000}, "found": 2})
+
+    def test_request_errors_name_the_cause_without_the_url(self):
+        failed = requests.HTTPError("https://api.telegram.org/botSECRET/x", response=Mock(status_code=503))
+        self.assertEqual(jobwatch.request_problem(failed), "HTTP 503")
+        with patch.object(jobwatch.requests, "post", side_effect=requests.ConnectTimeout("https://api.telegram.org/botSECRET/x")), \
+                self.assertRaises(ValueError) as raised:
+            jobwatch.telegram_call("SECRET", "sendMessage", {})
+        self.assertEqual(str(raised.exception), "Telegram sendMessage: ConnectTimeout")
 
     def test_digest_puts_new_jobs_first_and_names_each_company_once(self):
         digest = jobwatch.digest_text([
@@ -175,7 +226,7 @@ telegram: {chat_id: 123}
                 args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
                 out = io.StringIO()
                 with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found, verified)), \
-                        patch.object(jobwatch, "telegram_call"), patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(out):
+                        patch.object(jobwatch, "telegram_call"), patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test", JOBWATCH_LOG=""), redirect_stdout(out):
                     self.assertEqual(jobwatch.scan(args), 0)
                 return out.getvalue().strip()
 
