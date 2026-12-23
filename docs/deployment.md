@@ -69,7 +69,7 @@ The page listens on `127.0.0.1:8090` by default; use `--host` and `--port` to ch
 
 Scan times use the local time zone of the process. If the admin was not running at a scheduled time, it scans once when it starts again. A scan still running at a scheduled time, such as one started from the page a minute earlier, counts for that time.
 
-`/healthz` answers without a password. Each request is logged to stderr as one line with the time, client address, method, path, status, and duration; headers, the query string, and form data are not logged.
+`/healthz` answers without a password.
 
 The page is built for a desktop browser in a light theme. Adding and deleting keyword and company rows, and searching and sorting the companies, need JavaScript; nothing changes until you save.
 
@@ -108,3 +108,31 @@ docker run --rm -i --platform linux/amd64 -e CLAUDE_CODE_OAUTH_TOKEN -v jobwatch
 ## Releases
 
 Each push to `main` builds the image, runs the tests inside it, and publishes it to GHCR as `main` and `sha-<commit>`. The workflow also saves a release manifest that names the image by digest. Deploying a published image is a separate, manual step.
+
+## Logs
+
+Jobwatch logs to stderr, one line per event. The messages are in Russian. By default the lines are plain text. `JOBWATCH_LOG=json`, which the Docker image sets, turns each into a JSON object with [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs) field names; Jobwatch's own fields are under `jobwatch`.
+
+| `event.action` | When |
+| --- | --- |
+| `scan.started`, `scan.finished`, `scan.exited` | A scan begins, ends, and its process exits with a code |
+| `company.checked` | Each company: source, positions found and matched, or the reason it failed |
+| `agent.attempt.started`, `agent.attempt.finished`, `agent.finished` | Claude Code looks for a recipe: attempts, cost, result |
+| `digest.part` | Each Telegram message, with its full text and whether it was delivered |
+| `schedule.skipped`, `schedule.failed` | A scheduled scan did not start, and why |
+| `scan.requested` | The scan button, and whether the scan started |
+| `settings.saved`, `settings.rejected`, `settings.imported`, `settings.import_rejected` | Changes to the settings: what changed, or why they were refused |
+| `auth.failed`, `request.cross_site` | A wrong password, or a form sent from another site |
+| `http.request`, `http.failed` | Each request to the admin, except successful `/healthz` checks |
+| `job.capture` | A screenshot failed in a `--debug` scan |
+| `scan.output` | Text the scan's process printed outside the log |
+| `admin.started`, `command.failed` | The admin starts; a command stops on an error |
+
+All events of one scan share `jobwatch.scan.id`. To follow one company or see the failures:
+
+```sh
+docker logs jobwatch 2>&1 | jq -c 'select(.jobwatch.company == "Linear")'
+docker logs jobwatch 2>&1 | jq -r 'select(."log.level" == "error") | .message'
+```
+
+Tokens, the admin password, the chat ID, headers, query strings of requests to the admin, and form data are not logged.

@@ -27,7 +27,8 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && test -x /usr/local/bin/chrome-headless-shell
 # Chromium cannot sandbox itself in the container; the scanner's Playwright also runs it without one.
 ENV JOBWATCH_PLAYWRIGHT_MCP="playwright-mcp --no-sandbox" \
-    JOBWATCH_MCP_BROWSER=/usr/local/bin/chrome-headless-shell
+    JOBWATCH_MCP_BROWSER=/usr/local/bin/chrome-headless-shell \
+    JOBWATCH_LOG=json
 COPY jobwatch.py jobwatch_admin.py jobwatch.yml ./
 RUN pip install --no-cache-dir --no-deps .
 USER 65534:65534
