@@ -5,7 +5,7 @@ import logging
 import re
 import tempfile
 import unittest
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import chdir, closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -148,6 +148,56 @@ telegram: {chat_id: 123}
                 self.assertEqual(agent.call_count, 2)
                 self.assertNotIn("Вызовы ИИ", send.call_args.args[2]["text"])
 
+    def test_scan_has_the_agent_fix_its_own_stale_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.yml"
+            config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
+            args = argparse.Namespace(config=config, dry_run=False, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            for directory in ("recipes", "agent-recipes"):
+                (Path(tmp) / directory).mkdir()
+            (Path(tmp) / "agent-recipes" / "example.yml").write_text("titles: .job\n")
+            lead, tester = ("QA Lead", "https://example.test/1", True), ("QA Engineer", "https://example.test/2", True)
+
+            def run(collected, fixed=(None, 3, "no luck"), status=0):
+                with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "telegram_call") as send, \
+                        patch.object(jobwatch, "run_recipe", side_effect=[collected]), \
+                        patch.object(jobwatch, "write_recipe", return_value=fixed) as agent, \
+                        patch.object(jobwatch.shutil, "which", return_value="/bin/claude"), \
+                        patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test", CLAUDE_CODE_OAUTH_TOKEN="token"), \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(jobwatch.scan(args), status)
+                return agent.call_count, send.call_args.args[2]["text"]
+
+            # Working recipes, a page with no openings and a counter that shows too few are left alone.
+            for healthy in (([lead], 2, 2), ([lead], 2, None), ([], 0, 0), ([lead], 3, 2)):
+                self.assertEqual(run(healthy)[0], 0)
+            asked, digest = run(([lead], 1, 2), ([lead, tester], 2, "2 jobs"))
+            self.assertEqual(asked, 1)
+            self.assertIn("QA Engineer", digest)
+            self.assertNotIn("Источники", digest)
+            # A failed repair keeps the old recipe's jobs and says what is wrong.
+            asked, digest = run(([lead], 1, 2))
+            self.assertEqual(asked, 1)
+            self.assertIn("QA Lead", digest)
+            self.assertIn("рецепт собрал 1 позиций из 2", digest)
+            # Two requests in a week are the limit; later the page may be asked about again.
+            self.assertEqual(run(([], 0, None))[0], 0)
+            with closing(jobwatch.open_db(args.db)) as db:
+                db.execute("UPDATE runs SET started_at = datetime('now', '-8 days')")
+                db.commit()
+            asked, digest = run(jobwatch.NoJobsError("No jobs collected"), status=1)
+            self.assertEqual(asked, 1)
+            self.assertIn("Example — ошибка проверки", digest)
+            self.assertEqual(run(([], 0, None), ([tester], 1, "1 job"))[0], 1)
+            # The user's own recipe is never replaced.
+            with closing(jobwatch.open_db(args.db)) as db:
+                db.execute("DELETE FROM agent_runs")
+                db.commit()
+            (Path(tmp) / "recipes" / "example.yml").write_text("titles: .mine\n")
+            asked, digest = run(([lead], 1, 2))
+            self.assertEqual(asked, 0)
+            self.assertIn("рецепт собрал 1 позиций из 2", digest)
+
     def test_embedded_boards(self):
         cases = {
             "https://boards-api.greenhouse.io/v1/boards/toloka/jobs?content=true": "https://job-boards.greenhouse.io/toloka",
@@ -210,7 +260,7 @@ telegram: {chat_id: 123}
                 return Mock(), second
             return None
         with patch.object(jobwatch, "next_listing_control", side_effect=action):
-            result, found, verified = jobwatch.collect(page, {"url": start}, re.compile("QA"))
+            result, found, verified, _ = jobwatch.collect(page, {"url": start}, re.compile("QA"))
         self.assertEqual((found, verified), (3, False))
         self.assertEqual(result, [
             ("QA One", base + "/one", True), ("QA Two", base + "/two", True),
@@ -225,7 +275,7 @@ telegram: {chat_id: 123}
             def run(jobs, found, dry_run=False, verified=True):
                 args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
                 out = io.StringIO()
-                with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found, verified)), \
+                with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found, verified, False)), \
                         patch.object(jobwatch, "telegram_call"), patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test", JOBWATCH_LOG=""), redirect_stdout(out):
                     self.assertEqual(jobwatch.scan(args), 0)
                 return out.getvalue().strip()
@@ -273,7 +323,7 @@ telegram: {chat_id: 123}
         ]}
         page.goto.side_effect = lambda *args, **kwargs: page.on.call_args.args[1](response)
         with patch.object(jobwatch, "next_listing_control", return_value=None):
-            jobs, found, verified = jobwatch.collect(page, {"url": page.url}, re.compile("QA"))
+            jobs, found, verified, _ = jobwatch.collect(page, {"url": page.url}, re.compile("QA"))
         self.assertTrue(verified)
         self.assertEqual(jobs, [
             ("QA One", "https://company.test/1", True), ("QA Two", "https://company.test/2", True),
@@ -320,6 +370,29 @@ function more() {
             ("QA Three", "https://jobs.test/3", True), ("QA Two", "https://jobs.test/careers", False),
         ])
         self.assertEqual((found, expected), (6, 6))
+
+    def test_animated_counter_and_unrelated_next_button(self):
+        jobs = '<h3><a href="/jobs/1">QA One</a></h3><h3><a href="/jobs/2">Designer</a></h3>'
+        pages = {
+            "https://jobs.test/counter": f'''<b id="total">0</b><div class="jobs">{jobs}</div><button id="more">Load more</button><script>
+document.getElementById('more').onclick = event => {{ event.target.remove(); document.getElementById('total').textContent = 2; }}</script>''',
+            "https://jobs.test/carousel": jobs + "<button>Next</button>",
+            "https://jobs.test/nothing": "<button>Next</button>",
+        }
+        recipe = {"titles": ".jobs a", "expect_count": "#total", "steps": [{"click_until_gone": "#more"}]}
+        clock = iter(range(0, 10000, 6))  # skips the ten-second wait for the list to change
+        with jobwatch.sync_playwright() as playwright:
+            browser = playwright.chromium.launch()
+            page = browser.new_page()
+            page.route("https://jobs.test/**", lambda route: route.fulfill(content_type="text/html", body=pages[route.request.url]))
+            counted = jobwatch.run_recipe(page, {"url": "https://jobs.test/counter"}, recipe, re.compile("QA"))
+            with patch.object(jobwatch.time, "monotonic", side_effect=lambda: next(clock)):
+                kept = jobwatch.collect(page, {"url": "https://jobs.test/carousel", "title_selector": "h3"}, re.compile("QA"))
+                with self.assertRaisesRegex(ValueError, "не изменился"):
+                    jobwatch.collect(page, {"url": "https://jobs.test/nothing", "title_selector": "h3"}, re.compile("QA"))
+            browser.close()
+        self.assertEqual(counted[1:], (2, 2))
+        self.assertEqual(kept, ([("QA One", "https://jobs.test/jobs/1", True)], 2, False, True))
 
     def test_recipe_for_a_page_without_openings(self):
         recipe = {"titles": "#roles a", "no_jobs": 'p:has-text("No open roles")', "steps": []}
