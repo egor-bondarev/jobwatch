@@ -32,7 +32,7 @@ flowchart TD
     M --> T[Telegram digest] -- delivered --> S[(SQLite state)]
 ```
 
-Jobwatch asks Claude Code about each page only once. If no proposed recipe passes, the scan keeps the results it got from the page and the digest says so.
+Jobwatch asks Claude Code about each page once, and again if the recipe stops finding all the jobs, at most twice a week. If no proposed recipe passes, the scan keeps the results it got from the page and the digest says so.
 
 ## Try it
 
@@ -81,7 +81,7 @@ docker run -d --name jobwatch --platform linux/amd64 -p 127.0.0.1:8090:8090 \
 
 **APIs before scraping.** A board API returns the full list of jobs and does not change with the page design. The cost is one small adapter per job board.
 
-**The agent writes a recipe, not the results.** Claude Code explores a page once and returns a short YAML recipe, which later scans run without a model. It has browser tools only, with no shell or file access, and a recipe can contain just three kinds of action: click each match, click until gone, and scroll to the end. This keeps scans cheap and repeatable, but a recipe can break when the site changes.
+**The agent writes a recipe, not the results.** Claude Code explores a page once and returns a short YAML recipe, which later scans run without a model. It has browser tools only, with no shell or file access, and a recipe can contain just three kinds of action: click each match, click until gone, and scroll to the end. This keeps scans cheap and repeatable, but a recipe can break when the site changes. When it collects no jobs, or fewer than the page's counter shows, the scan asks for a new one.
 
 **Code checks the agent's work.** The scraper runs every proposed recipe and compares the number of jobs with the page's own counter, if it has one, and with the agent's count. A failed check goes back to the agent as the reason for the next attempt. Attempts, pages per scan, and spending are all capped: a scan can spend at most $30, and spends nothing unless you give it a Claude token.
 

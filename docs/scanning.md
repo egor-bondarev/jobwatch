@@ -34,7 +34,7 @@ If a company's careers page embeds a Greenhouse, Lever, or Ashby board, the scan
 On other sites, the scanner opens the page in headless Chromium:
 
 - It checks links, headings, and buttons by default. To target a specific job title element, set the company's `title_selector` to a CSS selector.
-- It follows links to the full job list, clicks `Load more`, and follows `Next` buttons or `rel="next"` links, collecting matches at each step.
+- It follows links to the full job list, clicks `Load more`, and follows `Next` buttons or `rel="next"` links, collecting matches at each step. If a button changes nothing, the scanner keeps the jobs it has, and the digest says so.
 - It reads job lists from the JSON responses the page loads, which adds jobs that the page keeps hidden, such as those behind tabs or collapsed sections. A JSON list counts only when its field name, or the request path for generic fields such as `data`, mentions jobs, vacancies, positions, openings, postings, or careers.
 
 For a job list embedded in an iframe, use the iframe URL.
@@ -78,11 +78,11 @@ Otherwise, the scanner tells Claude Code what went wrong and asks again, up to `
 
 ### Requests made by a scan
 
-A scan can also ask Claude Code by itself. This happens when `claude` is installed, `CLAUDE_CODE_OAUTH_TOKEN` (create one with `claude setup-token`) or `ANTHROPIC_API_KEY` is set, and the scan cannot confirm a company's job list.
+A scan can also ask Claude Code by itself. This happens when `claude` is installed, `CLAUDE_CODE_OAUTH_TOKEN` (create one with `claude setup-token`) or `ANTHROPIC_API_KEY` is set, and the scan cannot confirm a company's job list, or a recipe Claude Code wrote during an earlier scan stops working: it collects no jobs, or fewer than `expect_count`.
 
-A scan asks about each page once, whatever the outcome, and about at most five pages per scan. With three attempts per page and up to $2 per attempt, one scan can spend at most $30. These limits are fixed; to turn the requests off, leave both variables unset.
+A scan asks about each page without a recipe once, whatever the outcome. It asks to fix a recipe only if there were fewer than two requests about that page in the last seven days; if the fix fails, the old recipe stays. A scan asks about at most five pages. With three attempts per page and up to $2 per attempt, one scan can spend at most $30. These limits are fixed; to turn the requests off, leave both variables unset.
 
-The recipes are saved in `agent-recipes` next to the state database; a recipe of the same name in the recipes directory takes precedence. The digest lists every request under **Вызовы ИИ** (AI calls): whether a recipe was found, after how many attempts, and why not. A request is remembered only when the digest is delivered, so a dry run asks again.
+The recipes are saved in `agent-recipes` next to the state database; a recipe of the same name in the recipes directory takes precedence, and scans never ask to change it. The digest lists every request under **Вызовы ИИ** (AI calls): whether a recipe was found, after how many attempts, and why not. A request is remembered only when the digest is delivered, so a dry run asks again.
 
 ## Tracking changes
 
