@@ -635,25 +635,17 @@ def telegram_call(token, method, data, files=None):
         raise ValueError(f"Telegram {method}: {request_problem(exc)}") from None
 
 
-def digest_text(found_jobs, notes, agent_notes=()):
-    """New jobs first, then the ones already reported, each company named once per section; titles link to the job.
-
-    Source problems follow the jobs. The text is Telegram HTML.
-    """
-    sections = []
-    for heading, wanted in (("🆕 Новые вакансии", True), ("Уже были в прошлых отчётах", False)):
-        companies = {}
-        for new, name, title, url in found_jobs:
-            if new == wanted:
-                companies.setdefault(name, []).append(f'• <a href="{html.escape(url)}">{html.escape(title)}</a>')
-        if companies:
-            sections.append(f"<b>{heading}</b>\n\n" + "\n\n".join(
-                f"<b>{html.escape(name)}</b>\n" + "\n".join(lines) for name, lines in companies.items()))
+def digest_text(found_jobs, notes):
+    """The jobs no earlier digest had, by company, then the problems. Titles link to the job; the text is Telegram HTML."""
+    companies = {}
+    for new, name, title, url in found_jobs:
+        if new:
+            companies.setdefault(name, []).append(f'• <a href="{html.escape(url)}">{html.escape(title)}</a>')
+    sections = ["<b>🆕 Новые вакансии</b>"] if companies else ["Новых вакансий нет."]
+    sections += [f"<b>{html.escape(name)}</b>\n" + "\n".join(lines) for name, lines in companies.items()]
     if notes:
-        sections.append("<b>Источники</b>\n" + "\n".join(html.escape(note) for note in notes))
-    if agent_notes:
-        sections.append("<b>Вызовы ИИ</b>\n" + "\n".join(html.escape(note) for note in agent_notes))
-    return "\n\n".join(sections) or "Подходящих вакансий нет."
+        sections.append("<b>Ошибки</b>\n" + "\n".join(html.escape(note) for note in notes))
+    return "\n\n".join(sections)
 
 
 def digest_parts(digest):
@@ -703,8 +695,8 @@ def scan(args):
         raise ValueError("Set the Telegram token and chat ID or pass --dry-run")
     words = "|".join(re.escape(word.strip()) for word in config["keywords"])
     pattern = re.compile(rf"(?<!\w)(?:{words})(?!\w)", re.I)
-    entries, found_jobs, pictures, agent_notes = [], [], [], []
-    failed, errors = False, 0
+    entries, found_jobs, pictures = [], [], []
+    failed, errors, agent_sites = False, 0, 0
     agent_recipes = Path(args.db).parent / "agent-recipes"
     # The agent runs only where it was given an account; the CLI alone is not enough.
     agent_ready = shutil.which(os.getenv("JOBWATCH_CLAUDE", "claude")) and (
@@ -774,9 +766,10 @@ def scan(args):
                             agent_skipped = "already_asked"
                 if ask and not agent_ready:
                     agent_skipped = "no_account"
-                elif ask and not agent_skipped and len(agent_notes) >= AGENT_SITES_PER_RUN:
+                elif ask and not agent_skipped and agent_sites >= AGENT_SITES_PER_RUN:
                     agent_skipped = "scan_limit"
                 if ask and not agent_skipped:
+                    agent_sites += 1
                     try:
                         listed, attempts, outcome = write_recipe(
                             company, browser, playwright.chromium.executable_path, recipe_path(agent_recipes, name),
@@ -790,11 +783,10 @@ def scan(args):
                           logging.WARNING if listed is None else logging.INFO, company=name, url=company["url"],
                           saved=listed is not None, attempts=attempts, result=outcome)
                     if listed is None:
-                        agent_notes.append(f"{name} — рецепт не подобран, попыток: {attempts}. {outcome[:200]}")
+                        entries.append(f"{name} — рецепт не подобран, попыток: {attempts}. {outcome[:200]}")
                     else:
                         source, found, verified, problem, empty = "recipe", len(listed), True, None, None
                         jobs = [job for job in listed if pattern.search(job[0])]
-                        agent_notes.append(f"{name} — рецепт подобран, попыток: {attempts}, позиций на странице: {found}")
                 if empty:
                     raise empty
                 if problem:
@@ -840,7 +832,7 @@ def scan(args):
             finally:
                 page.close()
         browser.close()
-        digest = digest_text(found_jobs, entries, agent_notes)
+        digest = digest_text(found_jobs, entries)
         if args.dry_run or not json_logs():  # as JSON, the digest is in the digest.part events
             print(digest)
         if not args.dry_run:

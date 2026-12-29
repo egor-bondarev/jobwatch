@@ -16,7 +16,7 @@ import jobwatch
 
 
 NEW = "<b>🆕 Новые вакансии</b>\n\n"
-SEEN = "<b>Уже были в прошлых отчётах</b>\n\n"
+NONE = "Новых вакансий нет."
 
 
 def link(url, title):
@@ -48,7 +48,7 @@ telegram: {chat_id: 123}
                 self.assertEqual(jobwatch.scan(args), 1)
                 digest, listing, detail = send.call_args_list
                 self.assertEqual(digest.args[2]["text"], NEW + "<b>Example</b>\n" + link("https://example.test/1", "Senior QA") + "\n"
-                                 + link("https://example.test/jobs", "QA Analyst") + "\n\n<b>Источники</b>\nOffline — ошибка проверки")
+                                 + link("https://example.test/jobs", "QA Analyst") + "\n\n<b>Ошибки</b>\nOffline — ошибка проверки")
                 self.assertEqual(digest.args[2]["parse_mode"], "HTML")
                 self.assertEqual([listing.args[1], detail.args[1]], ["sendDocument", "sendDocument"])
 
@@ -101,7 +101,7 @@ telegram: {chat_id: 123}
             jobwatch.telegram_call("SECRET", "sendMessage", {})
         self.assertEqual(str(raised.exception), "Telegram sendMessage: ConnectTimeout")
 
-    def test_digest_puts_new_jobs_first_and_names_each_company_once(self):
+    def test_digest_has_only_new_jobs_and_names_each_company_once(self):
         digest = jobwatch.digest_text([
             (False, "Alpha", "QA One", "https://a.test/1"),
             (True, "Beta", "QA & <Ops>", "https://b.test/?a=1&b=2"),
@@ -110,9 +110,21 @@ telegram: {chat_id: 123}
         ], ["Gamma — ошибка проверки"])
         self.assertEqual(digest, NEW
                          + "<b>Beta</b>\n" + link("https://b.test/?a=1&amp;b=2", "QA &amp; &lt;Ops&gt;") + "\n\n"
-                         + "<b>Alpha</b>\n" + link("https://a.test/3", "QA Three") + "\n\n"
-                         + SEEN + "<b>Alpha</b>\n" + link("https://a.test/1", "QA One") + "\n" + link("https://a.test/2", "QA Two")
-                         + "\n\n<b>Источники</b>\nGamma — ошибка проверки")
+                         + "<b>Alpha</b>\n" + link("https://a.test/3", "QA Three")
+                         + "\n\n<b>Ошибки</b>\nGamma — ошибка проверки")
+
+    def test_long_digest_continues_in_more_messages_and_loses_nothing(self):
+        jobs = [(True, f"Company {n // 3}", "QA & Test", f"https://example.test/{n}") for n in range(300)]
+        with patch.object(jobwatch, "telegram_call") as send, self.assertLogs("jobwatch"):
+            jobwatch.send_digest("token", "1", jobwatch.digest_text(jobs, ["Gamma — ошибка проверки"]))
+        parts = [call.args[2]["text"] for call in send.call_args_list]
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            self.assertLessEqual(len(part), 4096)
+            self.assertEqual(part.count("<a "), part.count("</a>"))
+        for _, _, title, url in jobs:
+            self.assertEqual("".join(parts).count(f'"{url}"'), 1)
+        self.assertTrue(parts[-1].endswith("Gamma — ошибка проверки"))
 
     def test_scan_asks_the_agent_once_about_each_unreadable_page(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,14 +151,14 @@ telegram: {chat_id: 123}
                 self.assertEqual(jobwatch.scan(args), 0)
                 digest = send.call_args.args[2]["text"]
                 self.assertIn("<b>Example</b>\n" + link("https://example.test/1", "QA Engineer") + "\n\n<b>Other</b>", digest)
+                self.assertNotIn("Example — рецепт", digest)
                 self.assertNotIn("Designer", digest)
-                self.assertTrue(digest.endswith("<b>Вызовы ИИ</b>\n"
-                                                "Example — рецепт подобран, попыток: 2, позиций на странице: 2\n"
+                self.assertTrue(digest.endswith("<b>Ошибки</b>\n"
                                                 "Other — рецепт не подобран, попыток: 1. Claude Code failed: not logged in"))
                 self.assertEqual(agent.call_args_list[0].args[3], Path(tmp) / "agent-recipes" / "example.yml")
                 jobwatch.scan(args)
                 self.assertEqual(agent.call_count, 2)
-                self.assertNotIn("Вызовы ИИ", send.call_args.args[2]["text"])
+                self.assertNotIn("рецепт не подобран", send.call_args.args[2]["text"])
 
     def test_scan_has_the_agent_fix_its_own_stale_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -174,11 +186,12 @@ telegram: {chat_id: 123}
             asked, digest = run(([lead], 1, 2), ([lead, tester], 2, "2 jobs"))
             self.assertEqual(asked, 1)
             self.assertIn("QA Engineer", digest)
-            self.assertNotIn("Источники", digest)
+            self.assertNotIn("Ошибки", digest)
             # A failed repair keeps the old recipe's jobs and says what is wrong.
             asked, digest = run(([lead], 1, 2))
             self.assertEqual(asked, 1)
-            self.assertIn("QA Lead", digest)
+            self.assertNotIn("QA Lead", digest)  # reported before
+            self.assertIn("рецепт не подобран, попыток: 3. no luck", digest)
             self.assertIn("рецепт собрал 1 позиций из 2", digest)
             # Two requests in a week are the limit; later the page may be asked about again.
             self.assertEqual(run(([], 0, None))[0], 0)
@@ -231,7 +244,7 @@ telegram: {chat_id: 123}
                 self.assertEqual(send.call_args.args[2]["text"], NEW + "<b>Example</b>\n" + link(*reversed(board[0])))
                 jobwatch.scan(args)
                 self.assertEqual(scraped.call_count, 1)
-                self.assertEqual(send.call_args.args[2]["text"], SEEN + "<b>Example</b>\n" + link(*reversed(board[0])))
+                self.assertEqual(send.call_args.args[2]["text"], NONE)
 
     def test_full_list_link_load_more_and_next(self):
         page = Mock()
@@ -284,20 +297,20 @@ telegram: {chat_id: 123}
             item = lambda job: "<b>Example</b>\n" + link(job[1], job[0])
             self.assertEqual(run([one], 10), NEW + item(one))
             self.assertEqual(run([two], 2, dry_run=True),
-                             NEW + item(two) + "\n\n<b>Источники</b>\nExample — проверьте источник: было 10 позиций, стало 2")
+                             NEW + item(two) + "\n\n<b>Ошибки</b>\nExample — проверьте источник: было 10 позиций, стало 2")
             # The dry run did not save QA Two, so it is still new.
-            self.assertEqual(run([one, two], 9), NEW + item(two) + "\n\n" + SEEN + item(one))
-            self.assertEqual(run([two], 9), SEEN + item(two))
+            self.assertEqual(run([one, two], 9), NEW + item(two))
+            self.assertEqual(run([two], 9), NONE)
 
             # An unconfirmed list is shown on the results page, not in the digest.
-            self.assertEqual(run([], 9, verified=False), "Подходящих вакансий нет.")
-            self.assertEqual(run([], 9), "Подходящих вакансий нет.")
+            self.assertEqual(run([], 9, verified=False), NONE)
+            self.assertEqual(run([], 9), NONE)
             # A recipe that replaces the page guess counts only jobs, so its smaller count is no drop.
             recipes = Path(tmp) / "recipes"
             recipes.mkdir()
             (recipes / "example.yml").write_text("titles: .job\n")
             with patch.object(jobwatch, "run_recipe", return_value=([], 2, None)):
-                self.assertEqual(run([], 9), "Подходящих вакансий нет.")
+                self.assertEqual(run([], 9), NONE)
 
     def test_json_job_lists(self):
         jobs = lambda data, url: list(jobwatch.json_jobs(data, url))

@@ -1,6 +1,6 @@
 # Jobwatch admin: design direction
 
-The admin is a settings page for one person, opened on the home network from a laptop. Reports go to Telegram, so the page has one job: check when the next scan runs and how the last one went, then change what is watched and when.
+The admin is a settings page for one person, opened on the home network from a laptop. New jobs and errors go to Telegram, so the admin has two jobs: list every job open now, and check when the next scan runs, how the last one went, and what is watched.
 
 Reading this as: a single-owner admin panel in the shape of a modern SaaS console (the owner's reference: a light grey-blue page, a left sidebar, one white working panel, a clean table with a header row, one blue primary button). Desktop and light theme only, by the owner's call. Dials ENERGY 1 / RHYTHM 2 / MOTION 1.
 
@@ -39,7 +39,7 @@ Status colors pair with words, never color alone: error `#B3261E` (on `#FDECEA` 
 |           |  Name ^   | Jobs page URL          | Selector  |  del |
 |           |  Linear   | https://jobs.ashby...  |           |  [x] |
 |           |                                                       |
-| Reports   |  Schedule   [Mon][Tue]...[Sun]   times                |
+| New jobs  |  Schedule   [Mon][Tue]...[Sun]   times                |
 | go to     |  Telegram   chat id                                   |
 | Telegram  |  > Import YAML                                        |
 |           |  [Save settings]  Unsaved changes  (sticky)           |
@@ -53,6 +53,8 @@ Status colors pair with words, never color alone: error `#B3261E` (on `#FDECEA` 
 ## Principles
 
 - One focal point per page: the status banner at the top of Settings, the table on Results.
+- Results has two tabs under its title, by the owner's call: the system log (the last scan by company) and Jobs. Each tab is a link to its own address; a 2px Blue underline and weight mark the current one.
+- Jobs is a plain table: title, company, first found. The newest come first, because the owner opens it to see what changed; the word "новая" marks the last scan's finds, in weight, not color.
 - Tables, not repeated labels: every list the owner edits (companies) is one table with a header row; adding a company adds a row, deleting the row removes the company on save.
 - The company table reads like a sheet, by the owner's call: cells look like text and become a field under the pointer (Frame border) or the keyboard (Blue focus ring), rows tint Mist on hover. Search by name and sort by name sit above it, the header stays pinned while scrolling, and a new row opens at the top.
 - Identity motif: the week marks. Seven day marks, filled Blue when the scan runs that day, are the only filled controls besides the primary button.

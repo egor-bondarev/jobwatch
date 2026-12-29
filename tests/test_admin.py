@@ -213,6 +213,32 @@ class ServerTest(unittest.TestCase):
         self.assertIn('href="/results"', main)
         self.assertNotIn("Alpha", main)
 
+    def test_jobs_tab_lists_open_jobs_and_keeps_those_of_a_failed_check(self):
+        get = lambda: requests.get(self.url + "/results/jobs", auth=("owner", "pw"), timeout=5).text
+        self.assertEqual(requests.get(self.url + "/results/jobs", timeout=5).status_code, 401)
+        self.assertIn("Обходов ещё не было", get())
+        with closing(jobwatch.open_db(self.db_path)) as db:
+            db.executemany("INSERT INTO runs (id, started_at) VALUES (?, datetime('now'))", [(1,), (2,)])
+            db.executemany("INSERT INTO checks (run_id, company, found, error) VALUES (?, ?, ?, ?)", [
+                (1, "Alpha", 5, None), (1, "Beta", 5, None), (1, "Removed", 5, None),
+                (2, "Alpha", 5, None), (2, "Beta", None, "Timeout")])
+            db.commit()
+            self.assertIn("Подходящих вакансий сейчас нет", get())
+            db.executemany("INSERT INTO jobs VALUES (?, ?, ?, ?, ?)", [
+                ("Alpha", "QA Closed", "https://a.test/1", 1, 1), ("Alpha", "QA Open", "https://a.test/2", 1, 2),
+                ("Alpha", "QA <New>", "https://a.test/3", 2, 2), ("Alpha", "QA Unsafe", "javascript:alert(1)", 1, 2),
+                ("Beta", "QA Beta", "https://b.test/1", 1, 1), ("Removed", "QA Removed", "https://r.test/1", 1, 1)])
+            db.commit()
+        page = get()
+        self.assertLess(page.index("QA &lt;New&gt;"), page.index("QA Open"))
+        self.assertEqual(page.count("<strong>новая</strong>"), 1)
+        self.assertEqual(page.count("Последняя проверка не удалась"), 1)
+        self.assertIn("QA Beta", page)
+        self.assertIn('<a href="/results/jobs" aria-current=page>', page)
+        self.assertIn('<a href="/results" aria-current="page">', page)  # the sidebar
+        for absent in ("QA Closed", "QA Removed", "javascript:"):
+            self.assertNotIn(absent, page)
+
     def test_settings_are_saved_and_scans_start(self):
         response = self.post("/settings", {"name": "Linear", "url": "https://jobs.ashbyhq.com/linear", "selector": "",
                                            "keyword": "QA", "times": "09:00", "day": "0", "chat_id": "1"})
