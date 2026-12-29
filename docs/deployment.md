@@ -57,7 +57,7 @@ To scan on a schedule, run the web admin, or add the command to cron using absol
 
 ## Web admin
 
-`jobwatch serve` runs a settings page and the scan schedule in one process. The page sets the companies, keywords, Telegram chat ID, and the days and times to scan, starts a scan on request, and opens the results of the last scan on a separate page, failures first. Each scan runs `jobwatch scan` as a child process, so Chromium runs only while a scan does. The settings are stored in the state database, next to the scan history.
+`jobwatch serve` runs a settings page and the scan schedule in one process. The page sets the companies, keywords, Telegram chat ID, and the days and times to scan, and starts a scan on request. The results page has two tabs: the last scan by company, failures first, and every matching job that is open now, the newest first. Each scan runs `jobwatch scan` as a child process, so Chromium runs only while a scan does. The settings are stored in the state database, next to the scan history.
 
 ```sh
 JOBWATCH_ADMIN_PASSWORD=... TELEGRAM_BOT_TOKEN=... .venv/bin/jobwatch serve

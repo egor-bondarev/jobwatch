@@ -51,12 +51,12 @@ The digest and the web admin are in Russian. Translate them if the user does not
 
 | What you see | What it means |
 | --- | --- |
-| `Подходящих вакансий нет.` and status 0 | Every page was read, but no title matched. Suggest broader keywords. |
+| `Новых вакансий нет.` and status 0 | Every page was read, but no title matched, or earlier digests already had every match. On a first scan, suggest broader keywords. |
 | `ошибка проверки` and status 1 | That company failed; the reason is on stderr. Retry once, then check the address. |
 | Navigation links or headings listed as jobs | The scanner guessed. Set `title_selector` for the company. |
 | Fewer jobs than the site shows | Write `recipes/<company>.yml` yourself after inspecting the page. The format is in [docs/scanning.md](docs/scanning.md#recipes). |
 
-A dry run saves nothing, so every job is marked as new each time.
+A dry run saves nothing, so it repeats the same jobs until a real scan delivers them. After that, the digest has only newer ones.
 
 ## Work on the code
 

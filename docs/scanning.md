@@ -12,7 +12,7 @@ How the scanner finds jobs, how to help it on a difficult site, and what it reme
 
 The scanner looks for `jobwatch.local.yml` in the current directory and falls back to `jobwatch.yml`. Use `--config` to select a different file. The selected file supplies the entire configuration.
 
-Keywords are case-insensitive and match at word boundaries. A job is included when its title matches at least one keyword. Each run includes all current matches, even if they appeared in a previous digest.
+Keywords are case-insensitive and match at word boundaries. A job is included when its title matches at least one keyword. The digest has only the matches that no earlier digest included; the [web admin](deployment.md#web-admin) lists every current match.
 
 If a site is unavailable, the scanner continues with the remaining companies and exits with status 1.
 
@@ -82,12 +82,14 @@ A scan can also ask Claude Code by itself. This happens when `claude` is install
 
 A scan asks about each page without a recipe once, whatever the outcome. It asks to fix a recipe only if there were fewer than two requests about that page in the last seven days; if the fix fails, the old recipe stays. A scan asks about at most five pages. With three attempts per page and up to $2 per attempt, one scan can spend at most $30. These limits are fixed; to turn the requests off, leave both variables unset.
 
-The recipes are saved in `agent-recipes` next to the state database; a recipe of the same name in the recipes directory takes precedence, and scans never ask to change it. The digest lists every request under **Вызовы ИИ** (AI calls): whether a recipe was found, after how many attempts, and why not. A request is remembered only when the digest is delivered, so a dry run asks again.
+The recipes are saved in `agent-recipes` next to the state database; a recipe of the same name in the recipes directory takes precedence, and scans never ask to change it. When no recipe is found, the digest says so under **Ошибки** (Errors), with the number of attempts and the reason. The log has every request. A request is remembered only when the digest is delivered, so a dry run asks again.
 
 ## Tracking changes
 
 The scanner keeps its state in `jobwatch.db`, an SQLite file in the current directory that is created on the first run. Use `--db` to choose a different file. A dry run or a failed delivery saves nothing, so its jobs stay marked as new.
 
-The digest marks jobs that no earlier digest included with 🆕. If a site returns less than half the positions of its previous successful check from the same source, the digest warns that the source may need attention.
+The digest has the jobs that no earlier digest included, then the failed checks and other problems under **Ошибки** (Errors). It is one Telegram message, unless it exceeds Telegram's limit: then it continues in the next one. If a site returns less than half the positions of its previous successful check from the same source, the digest warns that the source may need attention.
 
-The results page in the [web admin](deployment.md#web-admin) marks a site whose job list cannot be confirmed: no supported job board, recipe, `title_selector`, or JSON job list found it, so the jobs come only from guessing at links and headings, and some matches may not be jobs. Adding a recipe usually confirms the list.
+The **Вакансии** (Jobs) tab of the results page in the web admin lists every match that is open now, the newest first. If a company's last check failed, the tab keeps the jobs of its last successful check and says when that was.
+
+The **Системный лог** (System log) tab marks a site whose job list cannot be confirmed: no supported job board, recipe, `title_selector`, or JSON job list found it, so the jobs come only from guessing at links and headings, and some matches may not be jobs. Adding a recipe usually confirms the list.

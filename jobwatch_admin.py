@@ -375,7 +375,7 @@ th { text-align: left; font-weight: 500; font-size: .875rem; color: var(--slate)
 td { padding: .5rem; border-bottom: 1px solid var(--hairline); vertical-align: top; }
 th:first-child, td:first-child { padding-left: 0; }
 th:last-child, td:last-child { padding-right: 0; text-align: right; }
-col.name { width: 14rem; } col.selector { width: 13rem; } col.del { width: 3.25rem; }
+col.name { width: 14rem; } col.selector { width: 13rem; } col.found { width: 13rem; } col.del { width: 3.25rem; }
 thead th { position: sticky; top: 0; z-index: 1; background: var(--paper); }
 
 .table-tools { display: flex; align-items: center; gap: .75rem; margin-bottom: .75rem; }
@@ -396,6 +396,12 @@ button.sort { min-height: 32px; padding: 0 .25rem 0 0; border: 0; background: no
 button.sort:hover { background: none; color: var(--ink); }
 th[aria-sort=descending] button.sort svg { transform: rotate(180deg); }
 .none { padding: 1rem 0 0; color: var(--slate); }
+.tabs { border-bottom: 1px solid var(--hairline); margin-bottom: 1.25rem; }
+.tabs ul { list-style: none; margin: 0; padding: 0; display: flex; gap: 1.5rem; }
+.tabs a { display: block; padding: .625rem 0; border-bottom: 2px solid transparent; margin-bottom: -1px;
+  color: var(--slate); text-decoration: none; }
+.tabs a:hover { color: var(--ink); border-color: var(--frame); }
+.tabs a[aria-current=page] { color: var(--ink); font-weight: 600; border-color: var(--blue); }
 .results td { padding-top: .75rem; padding-bottom: .75rem; }
 .results th:last-child, .results td:last-child { text-align: left; }
 td.error { color: var(--error); }
@@ -550,9 +556,16 @@ def document(title, current, body, script=""):
 <title>{e(title)}</title><style>{STYLE}</style></head>
 <body><div class="shell">
 <nav class="side" aria-label="Разделы"><p class="brand">Jobwatch</p><ul>{nav}</ul>
-<p class="side-note">Отчёты приходят в Telegram.</p></nav>
+<p class="side-note">Новые вакансии и ошибки приходят в Telegram.</p></nav>
 <main class="panel">{body}</main>
 </div>{f"<script>{script}</script>" if script else ""}</body></html>"""
+
+
+def results_document(current, title, body):
+    tabs = "".join(f'<li><a href="{href}"{" aria-current=page" if href == current else ""}>{text}</a></li>'
+                   for href, text in (("/results", "Системный лог"), ("/results/jobs", "Вакансии")))
+    return document(f"Jobwatch: {title}", "/results", '<div class="head"><h1>Результаты обхода</h1></div>'
+                    f'<nav class="tabs" aria-label="Результаты обхода"><ul>{tabs}</ul></nav>{body}')
 
 
 def results_page(db):
@@ -579,8 +592,41 @@ def results_page(db):
                 'Сначала идут ошибки, потом списки, которые не удалось подтвердить.</p>'
                 '<table class="results"><thead><tr><th>Компания</th><th>Источник</th><th>Позиций</th></tr></thead>'
                 f"<tbody>{rows}</tbody></table>")
-    return document("Jobwatch: результаты обхода", "/results",
-                    f'<div class="head"><h1>Результаты обхода</h1></div>{body}')
+    return results_document("/results", "результаты обхода", body)
+
+
+def jobs_page(db):
+    """Every matching job that is open now, the newest first.
+
+    A company whose last check failed keeps the jobs of its last good check, dated, so a network failure hides nothing.
+    """
+    run = last_run(db)
+    jobs = [] if run is None else db.execute(
+        "SELECT j.company, j.title, j.url, j.first_run, first.started_at, j.last_run, last.started_at FROM jobs j "
+        "JOIN (SELECT company, max(run_id) AS run_id FROM checks WHERE error IS NULL GROUP BY company) good "
+        "ON good.company = j.company AND good.run_id = j.last_run "
+        "JOIN runs first ON first.id = j.first_run JOIN runs last ON last.id = j.last_run "
+        "WHERE j.company IN (SELECT company FROM checks WHERE run_id = ?) "
+        "ORDER BY j.first_run DESC, j.company COLLATE NOCASE, j.title COLLATE NOCASE", (run[0],)).fetchall()
+    if run is None:
+        body = '<p>Обходов ещё не было. Запустите обход на странице настроек или дождитесь расписания.</p>'
+    elif not jobs:
+        body = ('<p>Подходящих вакансий сейчас нет. Проверьте <a href="/results">системный лог</a> '
+                'или добавьте ключевые слова в <a href="/">настройках</a>.</p>')
+    else:
+        rows = "".join(
+            "<tr><td>" + (f'<a href="{e(url)}">{e(title)}</a>' if jobwatch.web_url(url) else e(title)) + f"</td><td>{e(company)}"
+            + (f'<div class="hint">Последняя проверка не удалась, данные: {e(when(utc(seen)))}</div>' if last != run[0] else "")
+            + f'</td><td><time>{e(when(utc(found)))}</time>{", <strong>новая</strong>" if first == run[0] else ""}</td></tr>'
+            for company, title, url, first, found, last, seen in jobs
+        )
+        new = sum(1 for job in jobs if job[3] == run[0])
+        body = (f'<p class="hint">Обход {e(when(utc(run[1])))}: вакансий <span class="num">{len(jobs)}</span>, '
+                f'новых <span class="num">{new}</span>. Сначала идут найденные недавно.</p>'
+                '<table class="results"><colgroup><col><col class="name"><col class="found"></colgroup>'
+                "<thead><tr><th>Вакансия</th><th>Компания</th><th>Впервые найдена</th></tr></thead>"
+                f"<tbody>{rows}</tbody></table>")
+    return results_document("/results/jobs", "вакансии", body)
 
 
 def missing_delivery(config):
@@ -773,11 +819,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_page("ok")
         if not self.authorized():
             return
-        if path.path not in {"/", "/results"}:
+        if path.path not in {"/", "/results", "/results/jobs"}:
             return self.send_error(404)
         done = parse_qs(path.query).get("done", [""])[0]
         with closing(jobwatch.open_db(self.db_path)) as db:
-            self.send_page(results_page(db) if path.path == "/results" else page(db, self.scanner, NOTICES.get(done)))
+            self.send_page(jobs_page(db) if path.path == "/results/jobs" else results_page(db) if path.path == "/results" else page(db, self.scanner, NOTICES.get(done)))
 
     def do_POST(self):
         if not self.authorized():
