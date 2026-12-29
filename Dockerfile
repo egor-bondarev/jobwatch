@@ -29,7 +29,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 ENV JOBWATCH_PLAYWRIGHT_MCP="playwright-mcp --no-sandbox" \
     JOBWATCH_MCP_BROWSER=/usr/local/bin/chrome-headless-shell \
     JOBWATCH_LOG=json
-COPY jobwatch.py jobwatch_admin.py jobwatch.yml ./
+COPY jobwatch.py jobwatch_admin.py jobwatch_hirehi.py jobwatch.yml ./
 RUN pip install --no-cache-dir --no-deps .
 USER 65534:65534
 VOLUME /data

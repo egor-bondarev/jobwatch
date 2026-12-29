@@ -20,6 +20,8 @@ import requests
 import yaml
 from playwright.sync_api import Error as BrowserError, sync_playwright
 
+import jobwatch_hirehi
+
 
 def web_url(value):
     return isinstance(value, str) and urlsplit(value).scheme in {"http", "https"} and bool(urlsplit(value).hostname)
@@ -80,6 +82,8 @@ def check_config(config):
         raise ValueError("keywords must be a non-empty list of strings")
     if not isinstance(config.get("telegram", {}), dict):
         raise ValueError("telegram must be a mapping")
+    if "hirehi" in config:
+        jobwatch_hirehi.check_settings(config["hirehi"])
     return config
 
 
@@ -117,6 +121,14 @@ SCHEMA = [
     "CREATE TABLE agent_runs (run_id INTEGER NOT NULL REFERENCES runs(id), company TEXT NOT NULL, url TEXT NOT NULL, saved INTEGER NOT NULL, attempts INTEGER NOT NULL, outcome TEXT NOT NULL);",
     # The job board a company's page was seen loading, so later scans read it through its API.
     "CREATE TABLE boards (company TEXT NOT NULL, url TEXT NOT NULL, board TEXT NOT NULL, PRIMARY KEY (company, url));",
+    # HireHi. Kept apart from the settings, which go to a scan as a file: the API key.
+    # A job's countries are those of the asked ones that HireHi puts it in; read_at is the day a word was last searched.
+    """CREATE TABLE secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE hirehi_words (word TEXT PRIMARY KEY, read_at TEXT NOT NULL);
+    CREATE TABLE hirehi_jobs (id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL, company TEXT NOT NULL,
+        format TEXT NOT NULL, location TEXT NOT NULL, level TEXT NOT NULL, salary TEXT NOT NULL, published TEXT NOT NULL,
+        remote_countries TEXT NOT NULL, word TEXT NOT NULL, countries TEXT NOT NULL, asked TEXT NOT NULL,
+        first_run INTEGER NOT NULL REFERENCES runs(id));""",
 ]
 
 
@@ -635,14 +647,17 @@ def telegram_call(token, method, data, files=None):
         raise ValueError(f"Telegram {method}: {request_problem(exc)}") from None
 
 
-def digest_text(found_jobs, notes):
-    """The jobs no earlier digest had, by company, then the problems. Titles link to the job; the text is Telegram HTML."""
+def digest_text(found_jobs, notes, hirehi="", only=None):
+    """The jobs no earlier digest had, by company, then HireHi's part and the problems. The text is Telegram HTML."""
     companies = {}
     for new, name, title, url in found_jobs:
         if new:
             companies.setdefault(name, []).append(f'• <a href="{html.escape(url)}">{html.escape(title)}</a>')
-    sections = ["<b>🆕 Новые вакансии</b>"] if companies else ["Новых вакансий нет."]
+    sections = ["<b>🆕 Новые вакансии</b>"] if companies else [] if only == "hirehi" else [
+        "На сайтах компаний новых вакансий нет." if hirehi or only else "Новых вакансий нет."]
     sections += [f"<b>{html.escape(name)}</b>\n" + "\n".join(lines) for name, lines in companies.items()]
+    if hirehi:
+        sections.append(hirehi)
     if notes:
         sections.append("<b>Ошибки</b>\n" + "\n".join(html.escape(note) for note in notes))
     return "\n\n".join(sections)
@@ -688,9 +703,13 @@ def scan(args):
     SCAN["scan"] = {"id": os.getenv("JOBWATCH_SCAN_ID") or time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
                     "trigger": os.getenv("JOBWATCH_SCAN_TRIGGER", "cli")}
     config = load_config(args.config)
+    # Taken out of the environment, so Claude Code does not inherit it.
+    hirehi, hirehi_key = config.get("hirehi", {}), os.environ.pop("HIREHI_API_KEY", "").strip()
     telegram = config.get("telegram", {})
     token = telegram.get("bot_token") or os.getenv(telegram.get("bot_token_env", "TELEGRAM_BOT_TOKEN"))
     chat = telegram.get("chat_id") or os.getenv("TELEGRAM_CHAT_ID")
+    if args.only == "hirehi" and not hirehi:
+        raise ValueError("Add hirehi to the configuration to scan it")
     if not args.dry_run and not (token and chat):
         raise ValueError("Set the Telegram token and chat ID or pass --dry-run")
     words = "|".join(re.escape(word.strip()) for word in config["keywords"])
@@ -701,11 +720,13 @@ def scan(args):
     # The agent runs only where it was given an account; the CLI alone is not enough.
     agent_ready = shutil.which(os.getenv("JOBWATCH_CLAUDE", "claude")) and (
         os.getenv("CLAUDE_CODE_OAUTH_TOKEN") or os.getenv("ANTHROPIC_API_KEY"))
-    event("scan.started", f"Обход начат: компаний {len(config['companies'])}", companies=len(config["companies"]), dry_run=args.dry_run)
+    companies = [] if args.only == "hirehi" else config["companies"]
+    event("scan.started", f"Обход начат: {'только HireHi' if args.only == 'hirehi' else f'компаний {len(companies)}'}",
+          companies=len(companies), only=args.only, dry_run=args.dry_run)
     with TemporaryDirectory() as temp, closing(open_db(args.db)) as db, sync_playwright() as playwright:
         run = db.execute("INSERT INTO runs (started_at) VALUES (datetime('now'))").lastrowid
         browser = playwright.chromium.launch()
-        for company in config["companies"]:
+        for company in companies:
             name = company["name"]
             page = browser.new_page()
             checked, noted, agent_skipped = time.monotonic(), len(entries), None
@@ -832,7 +853,28 @@ def scan(args):
             finally:
                 page.close()
         browser.close()
-        digest = digest_text(found_jobs, entries)
+        hirehi_digest, hirehi_new = "", 0
+        # Asked for by name, HireHi is searched even when it is left out of the scheduled scans.
+        if args.only == "hirehi" or hirehi.get("enabled") and not args.only:
+            checked = time.monotonic()
+            db.execute("SAVEPOINT hirehi")
+            try:
+                result = jobwatch_hirehi.sync(db, hirehi_key, hirehi, run)
+            except ValueError as exc:
+                # Nothing it read is kept, so the next scan reads the same days again.
+                db.execute("ROLLBACK TO hirehi")
+                event("company.checked", f"HireHi: ошибка проверки, {exc}", logging.ERROR, checked, company="HireHi", problem=str(exc))
+                db.execute("INSERT INTO checks (run_id, company, error) VALUES (?, 'HireHi', ?)", (run, str(exc)))
+                entries.append(f"HireHi: {exc}")
+                errors, failed = errors + 1, True
+            else:
+                hirehi_digest, hirehi_new = jobwatch_hirehi.digest(result), len(jobwatch_hirehi.news(result))
+                event("company.checked", f"HireHi: проверено {result['checked']}, новых {hirehi_new}", started=checked, company="HireHi",
+                      source="hirehi", found=result["checked"], matched=hirehi_new, verified=True)
+                db.execute("INSERT INTO checks (run_id, company, source, found, verified) VALUES (?, 'HireHi', 'hirehi', ?, 1)",
+                           (run, result["checked"]))
+            db.execute("RELEASE hirehi")
+        digest = digest_text(found_jobs, entries, hirehi_digest, args.only)
         if args.dry_run or not json_logs():  # as JSON, the digest is in the digest.part events
             print(digest)
         if not args.dry_run:
@@ -843,10 +885,11 @@ def scan(args):
             # Saved only after delivery, so a dry run or a failed send keeps the jobs marked as new.
             db.execute("UPDATE runs SET finished_at = datetime('now'), failed = ? WHERE id = ?", (failed, run))
             db.commit()
-    fresh = sum(new for new, *_ in found_jobs)
-    event("scan.finished", f"Обход закончен: компаний {len(config['companies'])}, ошибок {errors}, "
-          f"новых вакансий {fresh}, повторных {len(found_jobs) - fresh}", logging.WARNING if failed else logging.INFO, started,
-          companies=len(config["companies"]), errors=errors, new=fresh, seen=len(found_jobs) - fresh, dry_run=args.dry_run)
+    seen = sum(not new for new, *_ in found_jobs)
+    fresh = len(found_jobs) - seen + hirehi_new
+    event("scan.finished", f"Обход закончен: компаний {len(companies)}, ошибок {errors}, "
+          f"новых вакансий {fresh}, повторных {seen}", logging.WARNING if failed else logging.INFO, started,
+          companies=len(companies), only=args.only, errors=errors, new=fresh, seen=seen, dry_run=args.dry_run)
     return int(failed)
 
 
@@ -863,6 +906,7 @@ def main():
     command.add_argument("--config", help="Defaults to jobwatch.local.yml if present, otherwise jobwatch.yml")
     command.add_argument("--db", default="jobwatch.db", help="SQLite state file, created on first run (default: jobwatch.db)")
     command.add_argument("--recipes", default="recipes", help="Directory of per-company recipe files (default: recipes)")
+    command.add_argument("--only", choices=["sites", "hirehi"], help="Scan only the company sites or only HireHi (default: both)")
     command.add_argument("--debug", action="store_true")
     command.add_argument("--dry-run", action="store_true", help="Print digest without sending Telegram messages")
     admin = commands.add_parser("serve", help="Run the web admin and the scan schedule")

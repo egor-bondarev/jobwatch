@@ -15,6 +15,7 @@ The documentation and command line are in English; the digest and the web admin 
 - Reads Ashby, Greenhouse, Lever, Workday, BambooHR, and PeopleForce boards directly, and detects Ashby, Greenhouse, and Lever boards embedded in a company's own page.
 - On other sites, follows pagination and `Load more` buttons and picks up job lists from the JSON the page loads.
 - Marks new jobs, and warns when a site suddenly returns less than half the positions it had before.
+- Searches the HireHi job aggregator through its API, with a table of countries and work formats to show or hide. This needs a HireHi PRO subscription.
 - Runs from the command line, or as one process with a web admin and a schedule.
 
 ## How it works
@@ -87,7 +88,7 @@ docker run -d --name jobwatch --platform linux/amd64 -p 127.0.0.1:8090:8090 \
 
 **State is saved only after delivery.** If Telegram is down, the jobs stay new and appear in the next digest. The cost is that a delivery that fails halfway repeats some messages.
 
-**Uncertain results are labeled.** When only a guess at links and headings found the jobs, the results page marks the list as not confirmed.
+**Uncertain results are labeled.** When only a guess at links and headings found the jobs, the system log marks the list as not confirmed.
 
 **One process and one SQLite file.** The admin uses Python's standard HTTP server and starts each scan as a child process, so Chromium uses memory only during a scan. This suits one user on a home server, not a multi-user service.
 
@@ -97,7 +98,7 @@ docker run -d --name jobwatch --platform linux/amd64 -p 127.0.0.1:8090:8090 \
 .venv/bin/python -m unittest discover -s tests
 ```
 
-The recipe and cookie banner tests drive a real Chromium against pages defined in the tests, and the admin tests send requests to a real HTTP server. Job board responses, Telegram, and Claude Code are mocked, so the suite needs no accounts and spends nothing.
+The recipe and cookie banner tests drive a real Chromium against pages defined in the tests, and the admin tests send requests to a real HTTP server. Job board and HireHi responses, Telegram, and Claude Code are mocked, so the suite needs no accounts and spends nothing.
 
 Each push to `main` builds the Docker image, runs the tests inside it, and launches Chromium in it with the network off. The image is published only if all of that passes.
 
@@ -105,12 +106,12 @@ Each push to `main` builds the Docker image, runs the tests inside it, and launc
 
 - The web admin has one password and no HTTPS, so keep it on a network you trust.
 - The admin is laid out for desktop browsers.
-- Matching looks at job titles only, not at descriptions or locations.
+- Matching on company pages looks at job titles only, not at descriptions or locations. Only HireHi jobs are filtered by country and format.
 - The published image is built for Linux/amd64.
 
 ## Documentation
 
-- [Scanning reference](docs/scanning.md): configuration, supported boards, recipes, the Claude Code integration, and change tracking
+- [Scanning reference](docs/scanning.md): configuration, supported boards, recipes, the Claude Code integration, change tracking, and HireHi
 - [Running Jobwatch](docs/deployment.md): Telegram, the web admin, environment variables, and Docker
 - [Instructions for AI agents](AGENTS.md): guided setup and rules for working on the code
 - [Admin design notes](DESIGN.md): palette, layout, and principles
