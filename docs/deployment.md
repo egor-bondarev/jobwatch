@@ -16,6 +16,7 @@ Telegram delivery, the web admin, scheduling, and Docker.
 | `TELEGRAM_CHAT_ID` | `scan` | The chat that receives it, unless the configuration sets `telegram.chat_id` |
 | `JOBWATCH_ADMIN_PASSWORD` | `serve` | The admin password; `serve` does not start without it |
 | `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | `scan`, `serve` | Optional: lets scans [ask Claude Code for recipes](scanning.md#requests-made-by-a-scan) |
+| `HIREHI_API_KEY` | `scan`, `serve` | Optional: the [HireHi](scanning.md#hirehi) API key; a key saved in the web admin takes its place |
 | `TZ` | `serve` in a container | The time zone of the schedule |
 
 ## Telegram
@@ -51,13 +52,21 @@ Telegram delivery, the web admin, scheduling, and Docker.
 
 You can also set the token in `telegram.bot_token`, or name a different environment variable in `telegram.bot_token_env`. `TELEGRAM_CHAT_ID` sets the chat ID when the configuration does not.
 
+Add `--only sites` or `--only hirehi` to scan just one of the two.
+
 Add `--debug` to receive PNG screenshots of the job list and each matching job that has its own page. For jobs without a separate page, the digest includes the exact title and a link to the list.
 
 To scan on a schedule, run the web admin, or add the command to cron using absolute paths to the executable and configuration file. Make sure the cron process has access to the bot token and chat ID.
 
 ## Web admin
 
-`jobwatch serve` runs a settings page and the scan schedule in one process. The page sets the companies, keywords, Telegram chat ID, and the days and times to scan, and starts a scan on request. The results page has two tabs: the last scan by company, failures first, and every matching job that is open now, the newest first. Each scan runs `jobwatch scan` as a child process, so Chromium runs only while a scan does. The settings are stored in the state database, next to the scan history.
+`jobwatch serve` runs the web admin and the scan schedule in one process. The admin has three pages:
+
+- **Сайты компаний** (Company sites): every matching job that is open now, the newest first, and the settings: companies, keywords, and, for HireHi too, the Telegram chat ID and the days and times to scan.
+- **HireHi**: jobs from [HireHi](#hirehi) and its settings.
+- **Системный лог** (System log): the last scan by source, failures first. If it covered only the sites or only HireHi, the last scan of the other follows.
+
+Each settings tab starts a scan of its own source or a full scan. The schedule always runs a full scan. Each scan runs `jobwatch scan` as a child process, so Chromium runs only while a scan does. The settings are stored in the state database, next to the scan history.
 
 ```sh
 JOBWATCH_ADMIN_PASSWORD=... TELEGRAM_BOT_TOKEN=... .venv/bin/jobwatch serve
@@ -65,13 +74,23 @@ JOBWATCH_ADMIN_PASSWORD=... TELEGRAM_BOT_TOKEN=... .venv/bin/jobwatch serve
 
 ![The settings page: the next scan, keywords, and the company table](admin-settings.png)
 
-The page listens on `127.0.0.1:8090` by default; use `--host` and `--port` to change that. It asks for the password in `JOBWATCH_ADMIN_PASSWORD` (any user name). It does not use HTTPS, so expose it only on a network you trust. The bot token is read from `TELEGRAM_BOT_TOKEN` and is never stored or shown on the page. To start from an existing configuration, paste the YAML file under **Импорт из YAML** (Import from YAML); a `bot_token` in it is ignored.
+The page listens on `127.0.0.1:8090` by default; use `--host` and `--port` to change that. It asks for the password in `JOBWATCH_ADMIN_PASSWORD` (any user name). It does not use HTTPS, so expose it only on a network you trust. The bot token is read from `TELEGRAM_BOT_TOKEN` and is never stored or shown on the page. To start from an existing configuration, open **Сайты компаний**, then **Настройки** (Settings), and paste the YAML file under **Импорт из YAML** (Import from YAML); a `bot_token` in it is ignored.
 
-Scan times use the local time zone of the process. If the admin was not running at a scheduled time, it scans once when it starts again. A scan still running at a scheduled time, such as one started from the page a minute earlier, counts for that time.
+Scan times use the local time zone of the process. If the admin was not running at a scheduled time, it scans once when it starts again. A scan still running at a scheduled time, such as one started from the page a minute earlier, counts for that time if it is a full scan. After a scan of one source, the scheduled scan still runs. Settings cannot be saved while a scan runs.
 
 `/healthz` answers without a password.
 
-The page is built for a desktop browser in a light theme. Adding and deleting keyword and company rows, and searching and sorting the companies, need JavaScript; nothing changes until you save.
+The page is built for a desktop browser in a light theme. Adding and deleting keyword and company rows, and searching and sorting tables, need JavaScript; nothing changes until you save. Lists open under their field in browsers with customizable selects, such as Chrome 135 and later; others show the system menu.
+
+### HireHi
+
+The **HireHi** page searches [HireHi](scanning.md#hirehi). Save the companies and keywords under **Сайты компаний** first, then open **Настройки** (Settings) on the HireHi page, paste the API key, and save. Saving a key checks it and shows how many jobs each word found in the last week. The checkbox at the top adds HireHi to scheduled and full scans; **Запустить обход HireHi** (Scan HireHi) works without it, and starts only if HireHi accepts the key.
+
+To replace the key, paste a new one and save. **Удалить ключ** (Delete the key) removes it.
+
+The page never shows a saved key. The key is kept as plain text in the state database, apart from the other settings, and saving it makes the database readable only by its owner. Anyone who can read the database or its backups can read the key.
+
+The other two tabs list the jobs of the last 30 days that the country table shows, and those it hides, with the reason. Changing the table changes both tabs at once, without a request to HireHi.
 
 ## Docker
 
@@ -121,6 +140,7 @@ Jobwatch logs to stderr, one line per event. The messages are in Russian. By def
 | `digest.part` | Each Telegram message, with its full text and whether it was delivered |
 | `schedule.skipped`, `schedule.failed` | A scheduled scan did not start, and why |
 | `scan.requested` | The scan button, and whether the scan started |
+| `hirehi.key`, `hirehi.checked` | The HireHi key was saved or deleted; the result of checking the key, on saving it and before a scan of HireHi alone |
 | `settings.saved`, `settings.rejected`, `settings.imported`, `settings.import_rejected` | Changes to the settings: what changed, or why they were refused |
 | `auth.failed`, `request.cross_site` | A wrong password, or a form sent from another site |
 | `http.request`, `http.failed` | Each request to the admin, except successful `/healthz` checks |
@@ -135,4 +155,4 @@ docker logs jobwatch 2>&1 | jq -c 'select(.jobwatch.company == "Linear")'
 docker logs jobwatch 2>&1 | jq -r 'select(."log.level" == "error") | .message'
 ```
 
-Tokens, the admin password, the chat ID, headers, query strings of requests to the admin, and form data are not logged.
+Tokens, the HireHi key, the admin password, the chat ID, headers, query strings of requests to the admin, and form data are not logged.

@@ -33,7 +33,7 @@ class ScanTest(unittest.TestCase):
 keywords: [QA, Test]
 telegram: {chat_id: 123}
 """)
-            args = argparse.Namespace(config=config, dry_run=False, debug=True, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            args = argparse.Namespace(config=config, dry_run=False, debug=True, only=None, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
             with patch.object(jobwatch, "sync_playwright") as driver, patch.object(jobwatch, "telegram_call") as send, patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 page = driver.return_value.__enter__.return_value.chromium.launch.return_value.new_page.return_value
                 page.locator.return_value.filter.return_value.count.return_value = 0
@@ -61,7 +61,7 @@ telegram: {chat_id: 123}
 keywords: [QA]
 telegram: {chat_id: 123}
 """)
-            args = argparse.Namespace(config=config, dry_run=False, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            args = argparse.Namespace(config=config, dry_run=False, debug=False, only=None, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
             boards = [ValueError("ATS API request failed: HTTP 503 (https://offline.test)"), [("QA Lead", "https://e.test/1"), ("Designer", "https://e.test/2")]]
             with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "ats_jobs", side_effect=boards), \
                     patch.object(jobwatch, "telegram_call", side_effect=ValueError("Telegram sendMessage: ConnectTimeout")), \
@@ -135,7 +135,7 @@ telegram: {chat_id: 123}
 keywords: [QA]
 telegram: {chat_id: 123}
 """)
-            args = argparse.Namespace(config=config, dry_run=False, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            args = argparse.Namespace(config=config, dry_run=False, debug=False, only=None, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
             answers = [([("QA Engineer", "https://example.test/1", True), ("Designer", "https://example.test/2", True)], 2, "2 jobs"),
                        ValueError("Claude Code failed: not logged in")]
             with patch.object(jobwatch, "sync_playwright") as driver, patch.object(jobwatch, "telegram_call") as send, \
@@ -164,7 +164,7 @@ telegram: {chat_id: 123}
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.yml"
             config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
-            args = argparse.Namespace(config=config, dry_run=False, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            args = argparse.Namespace(config=config, dry_run=False, debug=False, only=None, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
             for directory in ("recipes", "agent-recipes"):
                 (Path(tmp) / directory).mkdir()
             (Path(tmp) / "agent-recipes" / "example.yml").write_text("titles: .job\n")
@@ -228,7 +228,7 @@ telegram: {chat_id: 123}
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.yml"
             config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
-            args = argparse.Namespace(config=config, dry_run=False, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+            args = argparse.Namespace(config=config, dry_run=False, debug=False, only=None, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
             board = [("QA Engineer", "https://jobs.lever.co/example/1"), ("Designer", "https://jobs.lever.co/example/2")]
 
             def collect(page, company, pattern):
@@ -286,7 +286,7 @@ telegram: {chat_id: 123}
             config.write_text("companies:\n  - {name: Example, url: 'https://example.test/jobs'}\nkeywords: [QA]\ntelegram: {chat_id: 123}\n")
 
             def run(jobs, found, dry_run=False, verified=True):
-                args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
+                args = argparse.Namespace(config=config, dry_run=dry_run, debug=False, only=None, db=Path(tmp) / "state.db", recipes=Path(tmp) / "recipes")
                 out = io.StringIO()
                 with patch.object(jobwatch, "sync_playwright"), patch.object(jobwatch, "collect", return_value=(jobs, found, verified, False)), \
                         patch.object(jobwatch, "telegram_call"), patch.dict("os.environ", TELEGRAM_BOT_TOKEN="test", JOBWATCH_LOG=""), redirect_stdout(out):

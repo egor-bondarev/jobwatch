@@ -8,7 +8,7 @@ If the user wants to use Jobwatch, follow [Help a user set it up](#help-a-user-s
 
 ### Rules
 
-- Never ask the user to paste the Telegram bot token or the admin password into the chat, and never print them. The user sets them in their own terminal and runs the commands that need them there.
+- Never ask the user to paste the Telegram bot token, the HireHi API key, or the admin password into the chat, and never print them. The user sets them in their own terminal and runs the commands that need them there.
 - If `jobwatch.local.yml` exists, do not read it whole: it may contain `telegram.bot_token`. Ask before changing it, and never overwrite it.
 - Scans can call Claude Code, which costs up to $30 per scan, when `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` is set, even with `--dry-run`. Run scans without these variables, as below. Run `jobwatch recipe` or set the variables only after the user agrees to the cost.
 - Keep the web admin on `127.0.0.1` unless the user asks for access from a trusted network. It has no HTTPS.
@@ -41,7 +41,7 @@ If the user wants to use Jobwatch, follow [Help a user set it up](#help-a-user-s
 
 5. Show the user the jobs found, and fix any problems using the table below.
 6. Connect Telegram: guide the user through [docs/deployment.md](docs/deployment.md#telegram). They create the bot, set the token, and run the first real scan in their own terminal.
-7. For a schedule, guide them through the [web admin](docs/deployment.md#web-admin) or [Docker](docs/deployment.md#docker). The admin keeps its own settings and does not read `jobwatch.local.yml`: the user pastes the file under **Импорт из YAML** (Import from YAML).
+7. For a schedule, guide them through the [web admin](docs/deployment.md#web-admin) or [Docker](docs/deployment.md#docker). The admin keeps its own settings and does not read `jobwatch.local.yml`: the user opens **Сайты компаний** (Company sites), then **Настройки** (Settings), and pastes the file under **Импорт из YAML** (Import from YAML).
 
 Setup is done when the dry run exits with status 0, the user recognizes the jobs in it, and, if they wanted Telegram, the digest has arrived.
 
@@ -60,7 +60,7 @@ A dry run saves nothing, so it repeats the same jobs until a real scan delivers 
 
 ## Work on the code
 
-- `jobwatch.py` holds the CLI, scanning, recipes, and delivery. `jobwatch_admin.py` holds the web admin and the schedule.
+- `jobwatch.py` holds the CLI, scanning, recipes, and delivery. `jobwatch_admin.py` holds the web admin and the schedule. `jobwatch_hirehi.py` holds the HireHi connector and must not import `jobwatch`, which runs as `__main__` during a scan.
 - Run the tests with `.venv/bin/python -m unittest discover -s tests`. They need Chromium, but no accounts.
 - Log with `event()` in `jobwatch.py`, never `print`. List a new event in [docs/deployment.md](docs/deployment.md#logs). Never log tokens, passwords, the chat ID, or the text of a `requests` exception, which holds the URL.
 - Text in the digest, the admin, and log messages is in Russian. Code, comments, and documentation are in English.

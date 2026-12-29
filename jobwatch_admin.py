@@ -25,18 +25,24 @@ from urllib.parse import parse_qs, urlsplit
 import yaml
 
 import jobwatch
+import jobwatch_hirehi
 from jobwatch import event
 
 
 DAY_NAMES = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 DEFAULT_SCHEDULE = {"times": ["09:00"], "days": list(range(7))}
 TIME = re.compile(r"(?:[01]?\d|2[0-3]):[0-5]\d")
-SOURCES = {"ats": "API доски вакансий", "recipe": "рецепт", "dom": "страница"}
+SOURCES = {"ats": "API доски вакансий", "hirehi": "API HireHi", "recipe": "рецепт", "dom": "страница"}
 NOTICES = {
     "saved": "Настройки сохранены.",
     "imported": "Настройки из YAML загружены. Проверьте их ниже.",
     "busy": "Обход уже идёт. Новый можно запустить, когда он закончится.",
+    "hirehi_started": "Ключ работает. Обход HireHi запущен.",
+    "key_deleted": "Ключ удалён.",
 }
+SCANS = {"sites": "Запустить обход сайтов", "hirehi": "Запустить обход HireHi"}
+# A scan keeps the database locked until its digest is delivered.
+LOCKED = "Идёт обход. Сохраните настройки, когда он закончится."
 
 
 def check_schedule(schedule):
@@ -70,6 +76,26 @@ def save_settings(db, config):
     db.commit()
 
 
+def load_key(db):
+    row = db.execute("SELECT value FROM secrets WHERE name = 'hirehi'").fetchone()
+    return row[0] if row else ""
+
+
+def save_key(db, db_path, key):
+    """Keep HireHi's API key in the database, which only its owner may then read; an empty key deletes it."""
+    db.execute("DELETE FROM secrets WHERE name = 'hirehi'")
+    if key:
+        for path in (f"{db_path}", f"{db_path}-wal", f"{db_path}-shm"):
+            if os.path.exists(path):
+                os.chmod(path, 0o600)
+        db.execute("INSERT INTO secrets VALUES ('hirehi', ?)", (key,))
+    db.commit()
+
+
+def hirehi_key(db):
+    return load_key(db) or os.environ.get("HIREHI_API_KEY", "").strip()
+
+
 def settings_changes(old, new):
     """What a save changed, for the log. The chat ID is private, so only the fact that it changed is told."""
     was = {company["name"]: company for company in (old or {}).get("companies", [])}
@@ -86,6 +112,7 @@ def settings_changes(old, new):
         "keywords_removed": [word for word in words if word not in new_words],
         "schedule": schedule_text(new["schedule"]) if (old or {}).get("schedule") != new["schedule"] else None,
         "chat_id_changed": chat(old) != chat(new) or None,
+        "hirehi": hirehi_text(new["hirehi"]) if "hirehi" in new and (old or {}).get("hirehi") != new["hirehi"] else None,
     }
     # shortcut: lists are cut to 50 entries, or one import could exceed Docker's 16 KB line; log one event per company if that hides too much.
     return {key: value[:50] if isinstance(value, list) else value for key, value in changes.items() if value}
@@ -95,10 +122,17 @@ def schedule_text(schedule):
     return f"{', '.join(DAY_NAMES[day] for day in schedule['days'])} в {', '.join(schedule['times'])}"
 
 
+def hirehi_text(settings):
+    told = lambda rule: ", ".join(f"{name} {'показывать' if rule[kind] else 'скрывать'}" for kind, name in jobwatch_hirehi.KINDS.items())
+    rules = [f"{row['country']}: {told(row)}" for row in settings["countries"][:50]]
+    return (f"{'включён' if settings['enabled'] else 'выключен'}; слова: {', '.join(settings['words'][:50])}; "
+            + "; ".join([*rules, f"{jobwatch_hirehi.REST}: {told(settings['other'])}"]))
+
+
 CHANGE_NAMES = {
     "companies_added": "добавлены компании", "companies_removed": "удалены компании", "companies_changed": "изменены компании",
     "keywords_added": "добавлены слова", "keywords_removed": "удалены слова", "schedule": "расписание",
-    "chat_id_changed": "изменён ID чата",
+    "chat_id_changed": "изменён ID чата", "hirehi": "HireHi",
 }
 
 
@@ -142,8 +176,9 @@ class Scanner:
     def __init__(self, db_path, recipes):
         self.db_path, self.recipes = db_path, recipes
         self.lock = threading.Lock()
-        self.process = self.started = self.finished = self.returncode = None
+        self.process = self.started = self.finished = self.returncode = self.only = None
         self.output = ""
+        # shortcut: after a restart a partial scan counts as a full one; store what each run covered if a slot is ever lost to that.
         with closing(jobwatch.open_db(db_path)) as db:
             self.last_attempt = utc(db.execute("SELECT max(coalesce(finished_at, started_at)) FROM runs").fetchone()[0])
 
@@ -151,20 +186,25 @@ class Scanner:
     def running(self):
         return self.process is not None and self.returncode is None
 
-    def start(self, config, trigger="manual"):
+    def start(self, config, trigger="manual", only=None):
         with self.lock:
             if self.running:
                 return False
+            with closing(jobwatch.open_db(self.db_path)) as db:
+                key = hirehi_key(db)
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as file:
                 json.dump(config, file)
-            self.started = self.last_attempt = datetime.now(timezone.utc)
+            self.started, self.only = datetime.now(timezone.utc), only
+            if not only:
+                self.last_attempt = self.started
             self.finished = self.returncode = None
             self.output = ""
             self.process = subprocess.Popen(
                 [sys.executable, "-m", "jobwatch", "scan", "--config", file.name,
-                 "--db", str(self.db_path), "--recipes", str(self.recipes)],
+                 "--db", str(self.db_path), "--recipes", str(self.recipes), *(["--only", only] if only else [])],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                env={**os.environ, "JOBWATCH_SCAN_ID": f"{self.started:%Y%m%dT%H%M%SZ}", "JOBWATCH_SCAN_TRIGGER": trigger},
+                env={**os.environ, "JOBWATCH_SCAN_ID": f"{self.started:%Y%m%dT%H%M%SZ}", "JOBWATCH_SCAN_TRIGGER": trigger,
+                     "HIREHI_API_KEY": key},
             )
             threading.Thread(target=self._follow, args=(self.process, file.name), daemon=True).start()
             return True
@@ -176,8 +216,10 @@ class Scanner:
         event("scan.exited", f"Процесс обхода завершён с кодом {returncode}", logging.WARNING if returncode else logging.INFO,
               scan={"id": f"{self.started:%Y%m%dT%H%M%SZ}"} if self.started else None, returncode=returncode)
         os.unlink(config_path)
-        # A slot that passed while this scan ran is covered by it, so the scan is not repeated right after.
-        self.finished = self.last_attempt = datetime.now(timezone.utc)
+        self.finished = datetime.now(timezone.utc)
+        # A slot that passed while a full scan ran is covered by it, so the scan is not repeated right after.
+        if not self.only:
+            self.last_attempt = self.finished
         self.returncode = returncode
 
 
@@ -271,8 +313,31 @@ def parse_form(form, current):
     config = {
         "companies": companies, "keywords": keywords, "schedule": schedule,
         "telegram": {**current.get("telegram", {}), "chat_id": form.get("chat_id", [""])[0].strip()},
+        **({"hirehi": current["hirehi"]} if "hirehi" in current else {}),
     }
     return config, problems
+
+
+def parse_hirehi(form):
+    """Turn the HireHi form into its settings, or problems as in parse_form. Its lists line up by row in the same way."""
+    problems, countries = [], []
+    words = list(dict.fromkeys(word.strip().lower() for word in form.get("word", []) if word.strip()))
+    if not jobwatch_hirehi.is_words(words):
+        problems.append(("word_0", "Слово для поиска не может быть длиннее 120 символов." if words else "Добавьте хотя бы одно слово для поиска."))
+    for country, remote, office in zip(*(form.get(field, []) for field in ("country", "remote", "office"))):
+        if not country:
+            continue
+        row = len(countries)
+        if country not in jobwatch_hirehi.names():
+            problems.append((f"country_{row}", f"{country}: такой страны нет в списке HireHi."))
+        elif country in {other["country"] for other in countries}:
+            problems.append((f"country_{row}", f"{country}: страна уже есть в таблице, оставьте одну строку."))
+        countries.append({"country": country, "remote": remote == "show", "office": office == "show"})
+    other = {kind: form.get(f"other_{kind}", [""])[0] == "show" for kind in jobwatch_hirehi.KINDS}
+    key = form.get("key", [""])[0].strip()
+    if key and not jobwatch_hirehi.KEY.fullmatch(key):
+        problems.append(("key", "Ключ неполный или содержит лишние символы. Скопируйте его из профиля HireHi ещё раз."))
+    return {"enabled": "enabled" in form, "words": words, "countries": countries, "other": other}, key, problems
 
 
 def import_yaml(text, current):
@@ -285,6 +350,7 @@ def import_yaml(text, current):
         "companies": companies, "keywords": loaded["keywords"],
         "telegram": {"chat_id": str(telegram.get("chat_id") or current.get("telegram", {}).get("chat_id", ""))},
         "schedule": current.get("schedule", DEFAULT_SCHEDULE),
+        **({"hirehi": loaded.get("hirehi") or current["hirehi"]} if "hirehi" in loaded or "hirehi" in current else {}),
     }, bool(telegram.get("bot_token"))
 
 
@@ -304,7 +370,7 @@ p { margin: 0 0 .75rem; }
 time, .num { font-variant-numeric: tabular-nums; }
 a { color: var(--blue); text-underline-offset: 2px; }
 a:hover { color: var(--blue-hover); text-decoration-thickness: 2px; }
-a, button, summary, label, input[type=checkbox] { cursor: pointer; }
+a, button, summary, label, select, input[type=checkbox] { cursor: pointer; }
 button:disabled { cursor: not-allowed; }
 :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 svg { flex: none; }
@@ -356,10 +422,26 @@ button:disabled, button:disabled:hover { background: var(--mist); color: var(--s
 .field-error { color: var(--error); font-size: .875rem; margin: .25rem 0 0; }
 [aria-invalid=true] { border-color: var(--error) !important; box-shadow: inset 0 0 0 1px var(--error); }
 
-input[type=text], input[type=url], textarea { font: inherit; width: 100%; min-height: 40px; padding: .4375rem .75rem;
+input[type=text], input[type=url], input[type=password], select, textarea { font: inherit; width: 100%; min-height: 40px; padding: .4375rem .75rem;
   border: 1px solid var(--frame); border-radius: 8px; background: var(--paper); color: var(--ink); }
+select { appearance: none; padding-right: 2.25rem;
+  background: var(--paper) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23596079' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right .75rem center; }
+/* The system menu on macOS covers the field; this one opens under it. Browsers without base-select keep the system menu. */
+@supports (appearance: base-select) {
+  select, ::picker(select) { appearance: base-select; }
+  select { align-items: center; }
+  select::picker-icon { display: none; }
+  /* Under the field, as tall as the room there; above it only when not even min-height fits. */
+  ::picker(select) { position-try-order: normal; margin: .25rem 0; padding: .25rem; box-sizing: border-box;
+    min-height: 5.25rem; max-height: min(20rem, 100% - .5rem); border: 1px solid var(--frame); border-radius: 8px;
+    background: var(--paper); color: var(--ink); }
+  select[name=country]::picker(select) { min-height: 10rem; }
+  option { min-height: 36px; padding: .25rem .75rem .25rem .5rem; border-radius: 6px; }
+  option:hover, option:focus-visible { background: var(--tint); }
+  option::checkmark { color: var(--blue); }
+}
 input::placeholder, textarea::placeholder { color: var(--slate); }
-input:hover, textarea:hover { border-color: var(--ink); }
+input:hover, select:hover, textarea:hover { border-color: var(--ink); }
 label.field { display: grid; gap: .375rem; max-width: 22rem; color: var(--slate); }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 legend { color: var(--slate); padding: 0; margin-bottom: .375rem; }
@@ -394,7 +476,8 @@ thead th { position: sticky; top: 0; z-index: 1; background: var(--paper); }
 .companies input[name=selector]:not(:hover):not(:focus)::placeholder { color: transparent; }
 button.sort { min-height: 32px; padding: 0 .25rem 0 0; border: 0; background: none; color: inherit; font-weight: inherit; gap: .25rem; }
 button.sort:hover { background: none; color: var(--ink); }
-th[aria-sort=descending] button.sort svg { transform: rotate(180deg); }
+th[aria-sort=ascending] .down, th[aria-sort=descending] .up { display: none; }
+.run + .run { margin-top: 2.5rem; }
 .none { padding: 1rem 0 0; color: var(--slate); }
 .tabs { border-bottom: 1px solid var(--hairline); margin-bottom: 1.25rem; }
 .tabs ul { list-style: none; margin: 0; padding: 0; display: flex; gap: 1.5rem; }
@@ -405,6 +488,19 @@ th[aria-sort=descending] button.sort svg { transform: rotate(180deg); }
 .results td { padding-top: .75rem; padding-bottom: .75rem; }
 .results th:last-child, .results td:last-child { text-align: left; }
 td.error { color: var(--error); }
+col.place { width: 15rem; } col.reason { width: 13rem; } col.day { width: 7.5rem; }
+.rules { max-width: 43rem; }
+.rules td { vertical-align: middle; }
+.rules td:nth-child(4) { text-align: right; }
+.rules th:nth-child(4) { text-align: right; }
+col.rule { width: 10rem; } col.hidden { width: 5rem; }
+label.check { display: inline-flex; align-items: center; gap: .5rem; min-height: 40px; }
+label.check.first { margin-bottom: 1.25rem; }
+.key { display: flex; align-items: flex-end; gap: .5rem; }
+.key .field { flex: 0 1 22rem; }
+.actions { display: flex; gap: .5rem; }
+.notice.bad { background: var(--error-tint); color: var(--error); }
+label.check input { width: 1.125rem; height: 1.125rem; margin: 0; accent-color: var(--blue); }
 
 .days { display: flex; gap: .5rem; }
 .day { position: relative; }
@@ -418,7 +514,7 @@ td.error { color: var(--error); }
 .day input[aria-invalid=true] + span { border-color: var(--error); }
 .schedule { display: flex; gap: 2.5rem; align-items: flex-start; }
 
-.savebar { position: sticky; bottom: 0; background: var(--paper); border-top: 1px solid var(--hairline);
+.savebar { position: sticky; bottom: 0; z-index: 2; background: var(--paper); border-top: 1px solid var(--hairline);
   padding: 1rem 0; display: flex; align-items: center; gap: 1rem; }
 .unsaved { color: var(--slate); }
 details { padding: 1.25rem 0 0; border-top: 1px solid var(--hairline); }
@@ -432,10 +528,68 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--mist); b
 """
 
 # Adding a row clones its <template>; deleting removes it. Nothing is stored until the form is saved.
-SCRIPT = """
+LIST_SCRIPT = """
 const form = document.querySelector('form.settings');
 const unsaved = document.querySelector('.unsaved');
 const changed = () => { unsaved.hidden = false; };
+form.addEventListener('input', (event) => { if (event.target.type !== 'search') changed(); });
+form.addEventListener('click', (event) => {
+  const add = event.target.closest('[data-add]');
+  const remove = event.target.closest('[data-remove]');
+  if (add) {
+    const item = document.getElementById(add.dataset.add + '-new').content.firstElementChild.cloneNode(true);
+    const list = document.getElementById(add.dataset.add);
+    if (add.dataset.at === 'start') list.prepend(item); else list.append(item);
+    item.querySelector('input, select').focus();
+  } else if (remove) {
+    const list = remove.closest('[data-list]');
+    remove.closest('[data-item]').remove();
+    document.querySelector(`[data-add="${list.id}"]`).focus();
+  } else {
+    return;
+  }
+  changed();
+  form.dispatchEvent(new Event('rows'));
+});
+// In a styled select Enter would send the form; it opens the list instead, as Space does.
+form.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.target.tagName !== 'SELECT') return;
+  event.preventDefault();
+  event.target.showPicker();
+});
+// The other forms leave the page, and with it what is not saved yet.
+for (const other of document.querySelectorAll('form:not(.settings)')) {
+  other.addEventListener('submit', (event) => {
+    const question = [other.dataset.confirm, unsaved.hidden ? '' : 'Несохранённые изменения на странице пропадут.'].filter(Boolean).join(' ');
+    if (question && !confirm(question + ' Продолжить?')) event.preventDefault();
+  });
+}
+"""
+SORT_SCRIPT = """
+const table = document.querySelector('table.results');
+const headers = table ? [...table.querySelectorAll('th[aria-sort]')] : [];
+const body = table && table.tBodies[0];
+const rows = body ? [...body.rows] : [];
+const collator = new Intl.Collator('ru', {sensitivity: 'base', numeric: true});
+for (const header of headers) {
+  header.querySelector('button').addEventListener('click', () => {
+    const was = header.getAttribute('aria-sort');
+    const direction = was === 'none' ? header.dataset.first : was === 'ascending' ? 'descending' : 'ascending';
+    for (const other of headers) other.setAttribute('aria-sort', other === header ? direction : 'none');
+    const sign = direction === 'ascending' ? 1 : -1;
+    const value = (row) => {
+      const cell = row.cells[header.cellIndex];
+      return (cell.querySelector('time')?.dateTime ?? cell.textContent).trim();
+    };
+    // From the page's own order each time, so jobs of one company stay the newest first.
+    body.append(...[...rows].sort((a, b) => {
+      const [x, y] = [value(a), value(b)];
+      return !x || !y ? Number(!x) - Number(!y) : sign * collator.compare(x, y);
+    }));
+  });
+}
+"""
+SCRIPT = LIST_SCRIPT + """
 const recount = () => {
   const count = document.querySelector('#companies-count');
   if (count) count.textContent = document.querySelectorAll('#companies tr').length;
@@ -481,35 +635,20 @@ document.getElementById('companies-none').querySelector('button').addEventListen
   filter();
   search.focus();
 });
-form.addEventListener('input', (event) => { if (event.target !== search) changed(); });
-form.addEventListener('click', (event) => {
-  const add = event.target.closest('[data-add]');
-  const remove = event.target.closest('[data-remove]');
-  if (add) {
-    const item = document.getElementById(add.dataset.add + '-new').content.firstElementChild.cloneNode(true);
-    const list = document.getElementById(add.dataset.add);
-    if (add.dataset.at === 'start') list.prepend(item); else list.append(item);
-    item.querySelector('input').focus();
-  } else if (remove) {
-    const list = remove.closest('[data-list]');
-    remove.closest('[data-item]').remove();
-    document.querySelector(`[data-add="${list.id}"]`).focus();
-  } else {
-    return;
-  }
-  changed();
+form.addEventListener('rows', () => {
   recount();
   filter();
 });
 """
 
 ICONS = {
-    "settings": '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>',
-    "results": '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 9.5h17M3.5 14.5h17M9 9.5V20"/></svg>',
+    "sites": '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg>',
+    "log": '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 9.5h17M3.5 14.5h17M9 9.5V20"/></svg>',
+    "hirehi": '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><rect x="3.5" y="7.5" width="17" height="12" rx="2"/><path d="M9 7.5V5h6v2.5M3.5 12.5h17"/></svg>',
     "info": '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>',
     "plus": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
     "delete": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
-    "sort": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>',
+    "sort": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path class="up" d="M7 10l5-5 5 5"/><path class="down" d="M7 14l5 5 5-5"/></svg>',
     "close": '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
 }
 
@@ -523,10 +662,10 @@ def field_error(field, errors):
     return f'<p class="field-error" id="{field}-error">{e(errors[field])}</p>' if field in errors else ""
 
 
-def keyword_item(word="", index=None, errors={}):
-    field = "" if index is None else invalid(f"keyword_{index}", errors)
+def keyword_item(word="", index=None, errors={}, name="keyword"):
+    field = "" if index is None else invalid(f"{name}_{index}", errors)
     label = f"Удалить слово {word}" if word else "Удалить слово"
-    return (f'<div class="keyword" data-item><input type="text" name="keyword"{field} value="{e(word)}" '
+    return (f'<div class="keyword" data-item><input type="text" name="{name}"{field} value="{e(word)}" '
             f'aria-label="Ключевое слово" placeholder="Например, QA">'
             f'<button type="button" class="icon" data-remove aria-label="{e(label)}">{ICONS["close"]}</button></div>')
 
@@ -542,15 +681,21 @@ def company_row(company={}, index=None, errors={}):
 </tr>"""
 
 
-def last_run(db):
-    return db.execute("SELECT id, started_at FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+def last_run(db, connector):
+    """The last scan that covered the company sites, or HireHi: a scan may cover only one of them."""
+    return db.execute("SELECT id, started_at FROM runs WHERE id = "
+                      f"(SELECT max(run_id) FROM checks WHERE company {'=' if connector == 'hirehi' else '!='} 'HireHi')").fetchone()
+
+
+def job_link(url, title):
+    return f'<a href="{e(url)}" target="_blank" rel="noopener noreferrer">{e(title)}</a>' if jobwatch.web_url(url) else e(title)
 
 
 def document(title, current, body, script=""):
     active = ' aria-current="page"'
     nav = "".join(
         f'<li><a href="{href}"{active if href == current else ""}>{ICONS[icon]}{text}</a></li>'
-        for href, icon, text in (("/", "settings", "Настройки"), ("/results", "results", "Результаты обхода")))
+        for href, icon, text in (("/", "sites", "Сайты компаний"), ("/hirehi", "hirehi", "HireHi"), ("/log", "log", "Системный лог")))
     return f"""<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8">
 <title>{e(title)}</title><style>{STYLE}</style></head>
@@ -561,22 +706,33 @@ def document(title, current, body, script=""):
 </div>{f"<script>{script}</script>" if script else ""}</body></html>"""
 
 
-def results_document(current, title, body):
-    tabs = "".join(f'<li><a href="{href}"{" aria-current=page" if href == current else ""}>{text}</a></li>'
-                   for href, text in (("/results", "Системный лог"), ("/results/jobs", "Вакансии")))
-    return document(f"Jobwatch: {title}", "/results", '<div class="head"><h1>Результаты обхода</h1></div>'
-                    f'<nav class="tabs" aria-label="Результаты обхода"><ul>{tabs}</ul></nav>{body}')
+def tabbed(section, heading, tabs, current, title, body, script="", actions=""):
+    links = "".join(f'<li><a href="{href}"{" aria-current=page" if href == current else ""}>{text}</a></li>' for href, text in tabs)
+    return document(f"Jobwatch: {title}", section, f'<div class="head"><h1>{heading}</h1>{actions}</div>'
+                    f'<nav class="tabs" aria-label="{heading}"><ul>{links}</ul></nav>{body}', script)
 
 
-def results_page(db):
-    """The last scan, company by company; failures and unconfirmed lists first, since those need attention."""
-    run = last_run(db)
-    if run is None:
-        body = '<p>Обходов ещё не было. Запустите обход на странице настроек или дождитесь расписания.</p>'
-    else:
+def sites_document(current, title, body, script="", actions=""):
+    return tabbed("/", "Сайты компаний", (("/", "Подходящие"), ("/settings", "Настройки")),
+                  current, f"Сайты компаний, {title}", body, script, actions)
+
+
+def hirehi_document(current, title, body, script="", actions=""):
+    return tabbed("/hirehi", "HireHi", (("/hirehi", "Подходящие"), ("/hirehi/hidden", "Скрытые"), ("/hirehi/settings", "Настройки")),
+                  current, f"HireHi, {title}", body, script, actions)
+
+
+def log_page(db):
+    """The last scan, company by company; failures and unconfirmed lists first, since those need attention.
+
+    When the last scan covered only one connector, the last scan of the other follows.
+    """
+    runs = sorted({run for run in (last_run(db, "sites"), last_run(db, "hirehi")) if run}, reverse=True)
+    body = "" if runs else '<p>Обходов ещё не было. Запустите обход в <a href="/settings">настройках</a> или дождитесь расписания.</p>'
+    for run_id, started in runs:
         checks = db.execute(
             "SELECT company, source, found, verified, error FROM checks WHERE run_id = ? "
-            "ORDER BY error IS NULL, verified, company COLLATE NOCASE", (run[0],)).fetchall()
+            "ORDER BY error IS NULL, verified, company COLLATE NOCASE", (run_id,)).fetchall()
         failed = sum(1 for check in checks if check[4])
         unconfirmed = sum(1 for check in checks if not check[4] and not check[3])
         rows = "".join(
@@ -587,12 +743,13 @@ def results_page(db):
             + "</tr>"
             for name, source, found, verified, error in checks
         )
-        body = (f'<p class="hint">Обход {e(when(utc(run[1])))}: компаний <span class="num">{len(checks)}</span>, '
-                f'ошибок <span class="num">{failed}</span>, не подтверждено <span class="num">{unconfirmed}</span>. '
-                'Сначала идут ошибки, потом списки, которые не удалось подтвердить.</p>'
-                '<table class="results"><thead><tr><th>Компания</th><th>Источник</th><th>Позиций</th></tr></thead>'
-                f"<tbody>{rows}</tbody></table>")
-    return results_document("/results", "результаты обхода", body)
+        body += (f'<section class="run"><h2>Обход {e(when(utc(started)))}</h2>'
+                 f'<p class="hint">Проверено источников: <span class="num">{len(checks)}</span>, '
+                 f'ошибок <span class="num">{failed}</span>, не подтверждено <span class="num">{unconfirmed}</span>. '
+                 'Сначала идут ошибки, потом списки, которые не удалось подтвердить.</p>'
+                 '<table class="results"><thead><tr><th>Источник</th><th>Как прочитан</th><th>Позиций</th></tr></thead>'
+                 f"<tbody>{rows}</tbody></table></section>")
+    return document("Jobwatch: системный лог", "/log", f'<div class="head"><h1>Системный лог</h1></div>{body}')
 
 
 def jobs_page(db):
@@ -600,7 +757,7 @@ def jobs_page(db):
 
     A company whose last check failed keeps the jobs of its last good check, dated, so a network failure hides nothing.
     """
-    run = last_run(db)
+    run = last_run(db, "sites")
     jobs = [] if run is None else db.execute(
         "SELECT j.company, j.title, j.url, j.first_run, first.started_at, j.last_run, last.started_at FROM jobs j "
         "JOIN (SELECT company, max(run_id) AS run_id FROM checks WHERE error IS NULL GROUP BY company) good "
@@ -609,13 +766,13 @@ def jobs_page(db):
         "WHERE j.company IN (SELECT company FROM checks WHERE run_id = ?) "
         "ORDER BY j.first_run DESC, j.company COLLATE NOCASE, j.title COLLATE NOCASE", (run[0],)).fetchall()
     if run is None:
-        body = '<p>Обходов ещё не было. Запустите обход на странице настроек или дождитесь расписания.</p>'
+        body = '<p>Обходов сайтов ещё не было. Запустите обход в <a href="/settings">настройках</a> или дождитесь расписания.</p>'
     elif not jobs:
-        body = ('<p>Подходящих вакансий сейчас нет. Проверьте <a href="/results">системный лог</a> '
-                'или добавьте ключевые слова в <a href="/">настройках</a>.</p>')
+        body = ('<p>Подходящих вакансий сейчас нет. Проверьте <a href="/log">системный лог</a> '
+                'или добавьте ключевые слова в <a href="/settings">настройках</a>.</p>')
     else:
         rows = "".join(
-            "<tr><td>" + (f'<a href="{e(url)}">{e(title)}</a>' if jobwatch.web_url(url) else e(title)) + f"</td><td>{e(company)}"
+            f"<tr><td>{job_link(url, title)}</td><td>{e(company)}"
             + (f'<div class="hint">Последняя проверка не удалась, данные: {e(when(utc(seen)))}</div>' if last != run[0] else "")
             + f'</td><td><time>{e(when(utc(found)))}</time>{", <strong>новая</strong>" if first == run[0] else ""}</td></tr>'
             for company, title, url, first, found, last, seen in jobs
@@ -626,7 +783,131 @@ def jobs_page(db):
                 '<table class="results"><colgroup><col><col class="name"><col class="found"></colgroup>'
                 "<thead><tr><th>Вакансия</th><th>Компания</th><th>Впервые найдена</th></tr></thead>"
                 f"<tbody>{rows}</tbody></table>")
-    return results_document("/results/jobs", "вакансии", body)
+    return sites_document("/", "подходящие", body)
+
+
+def hirehi_jobs_page(db, hidden):
+    """HireHi's jobs of the last days that the country table shows, or those it hides, with the rule that did it."""
+    config, _ = load_settings(db)
+    settings = (config or {}).get("hirehi", jobwatch_hirehi.DEFAULTS)
+    current, title = ("/hirehi/hidden", "скрытые") if hidden else ("/hirehi", "подходящие")
+    found = [(job, jobwatch_hirehi.hidden_by(job, settings)) for job in jobwatch_hirehi.history(db)]
+    jobs = [(job, reason) for job, reason in found if bool(reason) == hidden]
+    off = "" if settings["enabled"] else '<p class="warning">HireHi выключен в расписании и полном обходе. <a href="/hirehi/settings">Включить в настройках</a></p>'
+    if not found:
+        body = '<p>Вакансий HireHi пока нет. Они появятся после первого обхода HireHi, запустить его можно в <a href="/hirehi/settings">настройках</a>.</p>'
+    elif not jobs:
+        body = ('<p>Скрытых вакансий нет: таблица стран пропустила все.</p>' if hidden else
+                '<p>Подходящих вакансий нет: все найденные скрыла таблица стран. Посмотрите <a href="/hirehi/hidden">скрытые</a> '
+                'или измените правила в <a href="/hirehi/settings">настройках</a>.</p>')
+    else:
+        last = (last_run(db, "hirehi") or [None])[0]
+        rows = "".join(
+            "<tr><td>" + job_link(job["url"], job["title"])
+            + (", <strong>новая</strong>" if job["first_run"] == last else "")
+            + "".join(f'<div class="hint">{e(text)}</div>' for text in [", ".join(filter(None, (job["level"], job["salary"])))] if text)
+            + f'</td><td>{e(job["company"])}</td><td>{e(jobwatch_hirehi.place(job))}</td>'
+            + (f"<td>{e(reason)}</td>" if hidden else "")
+            + f'<td><time datetime="{job["published"]}">{datetime.fromisoformat(job["published"]):%d.%m.%Y}</time></td></tr>'
+            for job, reason in jobs)
+        counted = (f'Скрыто: <span class="num">{len(jobs)}</span>. Правила меняются в <a href="/hirehi/settings">настройках</a>.' if hidden else
+                   f'Подходящих: <span class="num">{len(jobs)}</span>. Среди них могут быть уже закрытые.')
+        body = (f'<p class="hint">Опубликованы за последние {jobwatch_hirehi.HISTORY_DAYS} дней. {counted}</p>'
+                f'<table class="results"><colgroup><col><col class="name"><col class="place">{"<col class=reason>" if hidden else ""}<col class="day"></colgroup>'
+                f'<thead><tr><th>Вакансия</th>{sort_header("Компания", "none", "ascending")}<th>Формат и место</th>{"<th>Почему скрыта</th>" if hidden else ""}{sort_header("Дата", "descending", "descending")}</tr></thead>'
+                f"<tbody>{rows}</tbody></table>")
+    return hirehi_document(current, title, off + body, SORT_SCRIPT)
+
+
+def sort_header(text, now, first):
+    return f'<th aria-sort="{now}" data-first="{first}"><button type="button" class="sort">{text}{ICONS["sort"]}</button></th>'
+
+
+def rule_select(name, label, show, field=""):
+    options = "".join(f'<option value="{value}"{" selected" if chosen else ""}>{text}</option>'
+                      for value, text, chosen in (("show", "показывать", show), ("hide", "скрывать", not show)))
+    return f'<select name="{name}"{field} aria-label="{e(label)}">{options}</select>'
+
+
+def country_row(row=None, index=None, errors={}, hidden=0):
+    country = row["country"] if row else ""
+    field = "" if index is None else invalid(f"country_{index}", errors)
+    options = "".join(f'<option{" selected" if name == country else ""}>{e(name)}</option>' for name in jobwatch_hirehi.names())
+    row = row or {"remote": False, "office": False}
+    return f"""<tr data-item>
+  <td><select name="country"{field} aria-label="Страна"><option value="">Выберите страну</option>{options}</select>{field_error(f"country_{index}", errors)}</td>
+  <td>{rule_select("remote", f"Удалённо, {country or 'новая страна'}", row["remote"])}</td>
+  <td>{rule_select("office", f"Офис и гибрид, {country or 'новая страна'}", row["office"])}</td>
+  <td class="num">{hidden or ""}</td>
+  <td><button type="button" class="icon" data-remove aria-label="{e(f'Удалить страну {country}' if country else 'Удалить строку')}">{ICONS["delete"]}</button></td>
+</tr>"""
+
+
+def hirehi_settings_page(db, scanner, notice=None, problems=(), draft=None, failure=None):
+    config, _ = load_settings(db)
+    settings = draft or (config or {}).get("hirehi", jobwatch_hirehi.DEFAULTS)
+    errors = {field: message for field, message in problems if field}
+    reasons = [jobwatch_hirehi.hidden_by(job, settings) or "" for job in jobwatch_hirehi.history(db)]
+    hidden = lambda name: sum(name in reason.partition(":")[0].split(", ") for reason in reasons)
+    words = "".join(keyword_item(word, index, errors, "word") for index, word in enumerate(settings["words"] or [""]))
+    countries = "".join(country_row(row, index, errors, hidden(row["country"])) for index, row in enumerate(settings["countries"]))
+    saved, inherited = bool(load_key(db)), bool(os.environ.get("HIREHI_API_KEY", "").strip())
+    state = ("Ключ сохранён. Чтобы заменить его, вставьте новый и сохраните настройки." if saved else
+             "Сейчас берём ключ из переменной окружения HIREHI_API_KEY. Ключ, сохранённый здесь, её заменит." if inherited else
+             "Ключ не задан, без него поиск не работает.")
+    notice_html = (f'<p class="notice bad" role="alert">{e(failure)}</p>' if failure else
+                   f'<p class="notice" role="status">{e(notice)}</p>' if notice else "")
+    problems_html = ("" if not problems else '<div class="problems" role="alert"><strong>Настройки не сохранены.</strong><ul>'
+                     + "".join(f'<li><a href="#{field}">{e(message)}</a></li>' if field else f"<li>{e(message)}</li>"
+                               for field, message in problems) + "</ul></div>")
+    missing = [*(["сначала сохраните настройки HireHi"] if config and "hirehi" not in config else []),
+               *([] if saved or inherited else ["не задан ключ API"])]
+    status, actions = scan_state(db, scanner, config, "hirehi", missing)
+    return hirehi_document("/hirehi/settings", "настройки", f"""{notice_html}
+{status}
+<form class="settings" method="post" action="/hirehi/settings">
+{problems_html}
+<label class="check first"><input type="checkbox" name="enabled"{" checked" if settings["enabled"] else ""}>Искать вакансии на HireHi по расписанию и при полном обходе</label>
+
+<section class="block">
+  <h2>Ключ API</h2>
+  <p class="hint">{e(state)} Создайте ключ в <a href="https://hirehi.ru/profile/api" target="_blank" rel="noopener noreferrer">профиле HireHi</a>, нужна подписка PRO. Достаточно разрешения «Вакансии».</p>
+  <div class="key"><label class="field">Ключ
+    <input type="password" name="key"{invalid("key", errors)} autocomplete="new-password" placeholder="{"Сохранён, не показываем" if saved else "hhk_..."}">
+    </label>{'<button type="submit" form="delete-key">Удалить ключ</button>' if saved else ""}</div>
+  {field_error("key", errors)}
+</section>
+
+<section class="block">
+  <h2>Слова для поиска</h2>
+  <p class="hint">Ищем каждое слово по всему каталогу HireHi. Если в строке несколько слов, в вакансии должны быть все. Вакансии по новому слову за прошлую неделю попадут только на эту страницу, не в Telegram.</p>
+  <div class="keywords" id="words" data-list>{words}
+  </div>{field_error("word_0", errors)}
+  <button type="button" class="add" data-add="words">{ICONS["plus"]}Добавить слово</button>
+  <template id="words-new">{keyword_item(name="word")}</template>
+</section>
+
+<section class="block">
+  <h2>Страны</h2>
+  <p class="hint">Вакансию на несколько стран показываем, если подходит хотя бы одна. Если место неизвестно, тоже показываем. Для недавно добавленной страны офисы распознает следующий обход.</p>
+  <table class="rules">
+    <colgroup><col><col class="rule"><col class="rule"><col class="hidden"><col class="del"></colgroup>
+    <thead><tr><th>Страна</th><th>Удалённо</th><th>Офис и гибрид</th><th>Скрыто</th><th><span class="sr-only">Удалить</span></th></tr></thead>
+    <tbody id="countries" data-list>{countries}</tbody>
+    <tbody><tr><td>{jobwatch_hirehi.REST}</td>
+      <td>{rule_select("other_remote", "Удалённо, остальные страны", settings["other"]["remote"])}</td>
+      <td>{rule_select("other_office", "Офис и гибрид, остальные страны", settings["other"]["office"])}</td>
+      <td class="num">{hidden(jobwatch_hirehi.REST) or ""}</td><td></td></tr></tbody>
+  </table>
+  <button type="button" class="add" data-add="countries">{ICONS["plus"]}Добавить страну</button>
+  <template id="countries-new">{country_row()}</template>
+</section>
+
+<div class="savebar"><button type="submit" class="primary">Сохранить настройки</button>
+<span class="unsaved" role="status"{"" if draft else " hidden"}>Есть несохранённые изменения</span></div>
+</form>
+
+{'<form id="delete-key" method="post" action="/hirehi/key/delete" data-confirm="Удалить ключ HireHi?"></form>' if saved else ""}""", LIST_SCRIPT, actions)
 
 
 def missing_delivery(config):
@@ -639,37 +920,47 @@ def missing_delivery(config):
     return missing
 
 
+def scan_state(db, scanner, config, connector, blocked=()):
+    """The banner and the two scan buttons of a connector's settings. `blocked` is what stops only its own scan."""
+    now, run = datetime.now().astimezone(), last_run(db, connector)
+    what = "HireHi" if connector == "hirehi" else "сайтов"
+    if scanner.running:
+        going = {"sites": "Идёт обход сайтов", "hirehi": "Идёт обход HireHi"}.get(scanner.only, "Идёт полный обход")
+        status = (f'<p class="next">{going}, начат <time>{e(when(scanner.started, now))}</time>.</p>'
+                  '<p class="hint">Результат появится здесь, когда обход закончится и вы обновите страницу.</p>')
+    elif config:
+        status = f'<p class="next">Следующий полный обход: <time>{e(when(next_slot(config["schedule"], now), now))}</time></p>'
+    else:
+        status = ('<p class="next">Расписание не задано: сначала добавьте ключевые слова и компании в '
+                  '<a href="/settings">настройках сайтов</a> и сохраните их.</p>')
+    crashed = scanner.returncode and scanner.only in (None, connector) and (run is None or utc(run[1]) < scanner.started)
+    if crashed:
+        status += f'<p>Последний обход {e(when(scanner.started, now))} не завершился, вывод ниже.</p>'
+    elif run is not None:
+        errors = [error for error, in db.execute(
+            f"SELECT error FROM checks WHERE run_id = ? AND error IS NOT NULL AND company {'=' if connector == 'hirehi' else '!='} 'HireHi'", (run[0],))]
+        result = ("без ошибок" if not errors else f"ошибок: {len(errors)}") if connector == "sites" else (
+            f'<span class="warning">{e(errors[0])}</span>' if errors else "без ошибок")
+        status += f'<p>Последний обход {what} {e(when(utc(run[1]), now))}: {result}. <a href="/log">Системный лог</a></p>'
+    else:
+        status += f"<p>Обходов {what} ещё не было.</p>"
+    missing = missing_delivery(config) if config else []
+    if missing or blocked:
+        status += (f'<p class="warning">{"Обход" if missing else f"Обход {what}"} не запустится: '
+                   f'{e(", ".join([*missing, *blocked]))}.</p>')
+    stopped = scanner.running or not config or missing
+    log = (f"<details><summary>Вывод последнего обхода</summary><pre>{e(scanner.output)}</pre></details>"
+           if scanner.output and not scanner.running else "")
+    actions = (f'<form class="actions" method="post" action="{"/hirehi/scan" if connector == "hirehi" else "/scan"}">'
+               f'<button name="only" value="{connector}"{" disabled" if stopped or blocked else ""}>{SCANS[connector]}</button>'
+               f'<button name="only" value=""{" disabled" if stopped else ""}>Запустить полный обход</button></form>')
+    return f'<section class="banner" aria-label="Состояние">{ICONS["info"]}<div>{status}</div></section>\n{log}', actions
+
+
 def page(db, scanner, notice=None, problems=(), draft=None):
     config, _ = load_settings(db)
     shown = draft or config or {"companies": [], "keywords": [], "telegram": {}, "schedule": DEFAULT_SCHEDULE}
-    now = datetime.now().astimezone()
-    run = last_run(db)
-
-    if scanner.running:
-        status = (f'<p class="next">Идёт обход, начат <time>{e(when(scanner.started, now))}</time>.</p>'
-                  '<p class="hint">Результат появится здесь, когда обход закончится и вы обновите страницу.</p>')
-    elif config:
-        status = f'<p class="next">Следующий обход: <time>{e(when(next_slot(config["schedule"], now), now))}</time></p>'
-    else:
-        status = '<p class="next">Расписание не задано: сначала добавьте ключевые слова и компании и сохраните настройки.</p>'
-    if scanner.returncode is not None and scanner.returncode != 0 and (run is None or utc(run[1]) < scanner.started):
-        status += f'<p>Последний обход {e(when(scanner.started, now))} не завершился, вывод ниже.</p>'
-    elif run is not None:
-        failed = db.execute("SELECT count(*) FROM checks WHERE run_id = ? AND error IS NOT NULL", (run[0],)).fetchone()[0]
-        status += (f'<p>Последний обход {e(when(utc(run[1]), now))}: '
-                   f'{"без ошибок" if not failed else f"ошибок: {failed}"}. '
-                   '<a href="/results">Результаты по компаниям</a></p>')
-    else:
-        status += '<p>Обходов ещё не было.</p>'
-    missing = missing_delivery(config) if config else []
-    if missing:
-        status += f'<p class="warning">Обход не запустится: {e(", ".join(missing))}.</p>'
-    button = ('<button disabled>Обход идёт</button>' if scanner.running
-              else '<button disabled>Сканировать сейчас</button>' if not config or missing
-              else '<button type="submit">Сканировать сейчас</button>')
-    log = (f"<details><summary>Вывод последнего обхода</summary><pre>{e(scanner.output)}</pre></details>"
-           if scanner.output and not scanner.running else "")
-
+    status, actions = scan_state(db, scanner, config, "sites")
     errors = {field: message for field, message in problems if field}
     keywords = "".join(keyword_item(word, index, errors) for index, word in enumerate(shown["keywords"] or [""]))
     companies = "".join(company_row(company, index, errors)
@@ -690,11 +981,9 @@ def page(db, scanner, notice=None, problems=(), draft=None):
     first_run = "" if shown["companies"] else (
         'Компаний пока нет. Заполните строку или загрузите готовый jobwatch.yml в разделе «Импорт из YAML» внизу. ')
 
-    return document("Jobwatch: настройки", "/", f"""
-<div class="head"><h1>Настройки</h1><form method="post" action="/scan">{button}</form></div>
+    return sites_document("/settings", "настройки", f"""
 {notice_html}
-<section class="banner" aria-label="Состояние">{ICONS["info"]}<div>{status}</div></section>
-{log}
+{status}
 
 <form class="settings" method="post" action="/settings">
 {problems_html}
@@ -727,7 +1016,7 @@ def page(db, scanner, notice=None, problems=(), draft=None):
 
 <section class="block">
   <h2>Расписание</h2>
-  <p class="hint">Время по часам сервера. Если Jobwatch не работал в момент обхода, обход пройдёт после запуска.</p>
+  <p class="hint">Общее для сайтов и HireHi. Время по часам сервера. Если Jobwatch не работал в момент обхода, обход пройдёт после запуска.</p>
   <div class="schedule">
     <fieldset><legend>Дни обхода</legend><div class="days">{days}</div>{field_error("day_0", errors)}</fieldset>
     <label class="field">Время, через запятую
@@ -738,7 +1027,7 @@ def page(db, scanner, notice=None, problems=(), draft=None):
 
 <section class="block">
   <h2>Telegram</h2>
-  <p class="hint">{e(token_line)}</p>
+  <p class="hint">Общий чат для сайтов и HireHi. {e(token_line)}</p>
   <label class="field">ID чата для дайджеста
     <input type="text" name="chat_id" value="{e(str(shown.get('telegram', {}).get('chat_id', '') or ''))}" inputmode="numeric"></label>
 </section>
@@ -754,7 +1043,7 @@ def page(db, scanner, notice=None, problems=(), draft=None):
 <textarea id="yaml" name="yaml" rows="10"></textarea>
 <button type="submit">Загрузить YAML</button>
 </form>
-</details>""", SCRIPT)
+</details>""", SCRIPT, actions)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -806,10 +1095,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def redirect(self, notice):
+    def redirect(self, notice, path="/settings"):
         self.send_response(303)
-        self.send_header("Location", f"/?done={notice}" if notice else "/")
+        self.send_header("Location", f"{path}?done={notice}" if notice else path)
         self.end_headers()
+
+    def check_key(self, db, words):
+        """Ask HireHi about the words with the key in use: what it counted, and what went wrong."""
+        try:
+            counts = jobwatch_hirehi.week_counts(hirehi_key(db), words)
+        except ValueError as exc:
+            event("hirehi.checked", f"Проверка HireHi не прошла: {exc}", logging.WARNING, problem=str(exc))
+            return "", str(exc)
+        told = ", ".join(f"{word}: {count}" for word, count in counts)
+        event("hirehi.checked", f"Проверка HireHi прошла: {told}")
+        return told, None
 
     def do_GET(self):
         path = urlsplit(self.path)
@@ -819,11 +1119,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_page("ok")
         if not self.authorized():
             return
-        if path.path not in {"/", "/results", "/results/jobs"}:
+        notice = NOTICES.get(parse_qs(path.query).get("done", [""])[0])
+        pages = {
+            "/": jobs_page,
+            "/settings": lambda db: page(db, self.scanner, notice),
+            "/log": log_page,
+            "/hirehi": lambda db: hirehi_jobs_page(db, hidden=False),
+            "/hirehi/hidden": lambda db: hirehi_jobs_page(db, hidden=True),
+            "/hirehi/settings": lambda db: hirehi_settings_page(db, self.scanner, notice),
+        }
+        if path.path not in pages:
             return self.send_error(404)
-        done = parse_qs(path.query).get("done", [""])[0]
         with closing(jobwatch.open_db(self.db_path)) as db:
-            self.send_page(jobs_page(db) if path.path == "/results/jobs" else results_page(db) if path.path == "/results" else page(db, self.scanner, NOTICES.get(done)))
+            self.send_page(pages[path.path](db))
 
     def do_POST(self):
         if not self.authorized():
@@ -838,15 +1146,27 @@ class Handler(BaseHTTPRequestHandler):
         form = parse_qs(self.rfile.read(length).decode(), keep_blank_values=True)
         with closing(jobwatch.open_db(self.db_path)) as db:
             config, _ = load_settings(db)
-            if self.path == "/scan":
+            if self.path in ("/scan", "/hirehi/scan"):
+                only = form.get("only", [""])[0] or None
+                if only and only not in SCANS:
+                    return self.send_error(400)
                 missing = missing_delivery(config) if config else ["настройки не заданы"]
-                started = not missing and self.scanner.start(config)
+                if only == "hirehi" and config and "hirehi" not in config:
+                    missing.append("настройки HireHi не сохранены")
+                if only == "hirehi" and not missing and not self.scanner.running:
+                    _, problem = self.check_key(db, config["hirehi"]["words"][:1])
+                    if problem:
+                        return self.send_page(hirehi_settings_page(db, self.scanner, failure=f"Обход не запущен: {problem}."), 400)
+                started = not missing and self.scanner.start(config, only=only)
                 reason = None if started else "; ".join(missing) or "уже идёт другой обход"
                 event("scan.requested", "Обход запущен кнопкой" if started else f"Обход кнопкой не запущен: {reason}",
-                      logging.INFO if started else logging.WARNING, accepted=started, reason=reason)
-                return self.redirect("" if started or missing else "busy")
+                      logging.INFO if started else logging.WARNING, accepted=started, only=only, reason=reason)
+                return self.redirect("busy" if not started and not missing else "hirehi_started" if started and only == "hirehi" else "",
+                                     "/settings" if self.path == "/scan" else "/hirehi/settings")
             if self.path == "/settings":
                 draft, problems = parse_form(form, config or {})
+                if self.scanner.running:
+                    problems.append((None, LOCKED))
                 if not problems:
                     save_settings(db, draft)
                     log_settings("settings.saved", "Настройки сохранены", config, draft)
@@ -854,8 +1174,39 @@ class Handler(BaseHTTPRequestHandler):
                 event("settings.rejected", "Настройки не сохранены: " + " ".join(text for _, text in problems[:50]),
                       logging.WARNING, fields=[field for field, _ in problems[:50]])
                 return self.send_page(page(db, self.scanner, problems=problems, draft=draft), 400)
+            if self.path == "/hirehi/settings":
+                draft, key, problems = parse_hirehi(form)
+                if not config:
+                    problems.append((None, "Сначала сохраните компании и ключевые слова в разделе «Сайты компаний», вкладка «Настройки»."))
+                elif self.scanner.running:
+                    problems.append((None, LOCKED))
+                if problems:
+                    if key and "key" not in dict(problems):
+                        problems.append(("key", "Вставьте ключ ещё раз: он не сохранён, и мы его не показываем."))
+                    event("settings.rejected", "Настройки HireHi не сохранены: " + " ".join(text for _, text in problems[:50]),
+                          logging.WARNING, fields=[field for field, _ in problems[:50] if field])
+                    return self.send_page(hirehi_settings_page(db, self.scanner, problems=problems, draft=draft), 400)
+                changed = {**config, "hirehi": draft}
+                save_settings(db, changed)
+                log_settings("settings.saved", "Настройки сохранены", config, changed)
+                if not key:
+                    return self.redirect("saved", "/hirehi/settings")
+                save_key(db, self.db_path, key)
+                event("hirehi.key", "Ключ HireHi сохранён", saved=True)
+                counts, problem = self.check_key(db, draft["words"])
+                return self.send_page(hirehi_settings_page(
+                    db, self.scanner, notice=f"Настройки сохранены. Ключ работает. Вакансий за неделю: {counts}.",
+                    failure=problem and f"Настройки сохранены, но ключ не прошёл проверку: {problem}."))
+            if self.path == "/hirehi/key/delete":
+                if self.scanner.running:
+                    return self.send_page(hirehi_settings_page(db, self.scanner, failure="Идёт обход. Удалите ключ, когда он закончится."), 400)
+                save_key(db, self.db_path, "")
+                event("hirehi.key", "Ключ HireHi удалён", saved=False)
+                return self.redirect("key_deleted", "/hirehi/settings")
             if self.path == "/import":
                 try:
+                    if self.scanner.running:
+                        raise ValueError(LOCKED)
                     imported, had_token = import_yaml(form.get("yaml", [""])[0], config or {})
                     save_settings(db, imported)
                 except (ValueError, yaml.YAMLError) as exc:

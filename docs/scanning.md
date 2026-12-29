@@ -7,6 +7,7 @@ How the scanner finds jobs, how to help it on a difficult site, and what it reme
 - [Recipes](#recipes)
 - [Writing recipes with Claude Code](#writing-recipes-with-claude-code)
 - [Tracking changes](#tracking-changes)
+- [HireHi](#hirehi)
 
 ## Configuration
 
@@ -90,6 +91,34 @@ The scanner keeps its state in `jobwatch.db`, an SQLite file in the current dire
 
 The digest has the jobs that no earlier digest included, then the failed checks and other problems under **Ошибки** (Errors). It is one Telegram message, unless it exceeds Telegram's limit: then it continues in the next one. If a site returns less than half the positions of its previous successful check from the same source, the digest warns that the source may need attention.
 
-The **Вакансии** (Jobs) tab of the results page in the web admin lists every match that is open now, the newest first. If a company's last check failed, the tab keeps the jobs of its last successful check and says when that was.
+The **Подходящие** (Matching) tab of the **Сайты компаний** (Company sites) page in the web admin lists every match that is open now, the newest first. If a company's last check failed, the tab keeps the jobs of its last successful check and says when that was.
 
-The **Системный лог** (System log) tab marks a site whose job list cannot be confirmed: no supported job board, recipe, `title_selector`, or JSON job list found it, so the jobs come only from guessing at links and headings, and some matches may not be jobs. Adding a recipe usually confirms the list.
+The **Системный лог** (System log) page marks a site whose job list cannot be confirmed: no supported job board, recipe, `title_selector`, or JSON job list found it, so the jobs come only from guessing at links and headings, and some matches may not be jobs. Adding a recipe usually confirms the list.
+
+## HireHi
+
+A scan can also search the catalog of [HireHi](https://hirehi.ru), a job aggregator, through its API. It needs a PRO subscription and an API key with the **Вакансии** (Jobs) permission. Set it up on the [HireHi page of the web admin](deployment.md#hirehi), or in the configuration file with the key in `HIREHI_API_KEY`:
+
+```yaml
+hirehi:
+  enabled: true
+  words: [qa, sdet, automation, test engineer]
+  countries:
+    - {country: Россия, remote: false, office: false}
+    - {country: Португалия, remote: true, office: true}
+  other: {remote: true, office: false}
+```
+
+Each entry of `words` is a separate search over the whole catalog, and a job must contain every word of the entry, in any order, in its title or company name. The `keywords` for company pages do not apply here.
+
+`countries` and `other` are the only reason to hide a job. `true` shows remote jobs, or office and hybrid ones, in that country; `other` covers every country not listed. Country names are HireHi's own, in Russian. In doubt a job is shown: one open to several countries needs only one that is allowed, and a job with no known place is never hidden. An office job that names a city outside the listed countries follows `other`.
+
+### What a scan reads
+
+- A new word reads the last 7 days. Its jobs go only to the admin, and the digest says how many there are.
+- After that, a scan reads from two days before the word's last successful scan, however long ago that was. Only jobs not seen before are news.
+- HireHi does not name the country of an office job, or of a remote job without one. The scan finds it by repeating the search with HireHi's country filter, once per listed country, and only when there are new jobs to place. Countries whose rule equals `other` are not asked about.
+- When HireHi asks to slow down, the scan waits as long as it says, up to 15 minutes per request.
+- If anything fails, the scan keeps nothing it read from HireHi, reports the reason, and reads the same days next time. Company pages are not affected.
+
+Whenever a scan covers HireHi, the digest says so, even with no new jobs. It lists up to 30 new jobs; the rest are in the admin. A job that a company page also lists can appear twice.

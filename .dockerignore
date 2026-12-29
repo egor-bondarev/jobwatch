@@ -3,4 +3,5 @@
 !pyproject.toml
 !jobwatch.py
 !jobwatch_admin.py
+!jobwatch_hirehi.py
 !jobwatch.yml

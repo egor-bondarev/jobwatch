@@ -135,7 +135,7 @@ class ServerTest(unittest.TestCase):
 
     def test_requests_are_logged_without_secrets(self):
         with self.assertLogs("jobwatch") as logged:
-            requests.get(self.url + "/?done=saved", auth=("owner", "pw"), timeout=5)
+            requests.get(self.url + "/settings?done=saved", auth=("owner", "pw"), timeout=5)
             requests.get(self.url + "/healthz", timeout=5)
             requests.get(self.url + "/", timeout=5)
             requests.get(self.url + "/", auth=("owner", "wrong-pw"), timeout=5)
@@ -159,7 +159,7 @@ class ServerTest(unittest.TestCase):
             self.post("/settings", {**form, "url": "linear.app"})
             self.assertEqual(self.post("/import", {"yaml": broken}).status_code, 400)
             self.post("/scan", {})
-            self.assertEqual(self.post("/scan", {}).headers["Location"], "/?done=busy")
+            self.assertEqual(self.post("/scan", {}).headers["Location"], "/settings?done=busy")
         actions = [record for record in logged.records if record.__dict__["event.action"] != "http.request"]
         self.assertEqual([record.__dict__["event.action"] for record in actions], [
             "settings.saved", "settings.saved", "settings.rejected", "settings.import_rejected", "scan.requested", "scan.requested"])
@@ -198,25 +198,25 @@ class ServerTest(unittest.TestCase):
         self.assertEqual([record.getMessage() for record in logged.records], ["Segmentation fault", "Процесс обхода завершён с кодом 1"])
         self.assertEqual(self.scanner.output, "Gett: ошибка проверки\nSegmentation fault\n\n")
 
-    def test_results_open_on_their_own_page_with_problems_first(self):
+    def test_log_opens_on_its_own_page_with_problems_first(self):
         get = lambda path: requests.get(self.url + path, auth=("owner", "pw"), timeout=5).text
-        self.assertIn("Обходов ещё не было", get("/results"))
+        self.assertIn("Обходов ещё не было", get("/log"))
         with closing(jobwatch.open_db(self.db_path)) as db:
             run = db.execute("INSERT INTO runs (started_at) VALUES (datetime('now'))").lastrowid
             db.executemany("INSERT INTO checks (run_id, company, source, found, verified, error) VALUES (?, ?, ?, ?, ?, ?)", [
                 (run, "Alpha", "ats", 5, 1, None), (run, "Beta", "dom", 3, 0, None), (run, "Gamma", None, None, None, "Timeout")])
             db.commit()
-        page = get("/results")
+        page = get("/log")
         self.assertLess(page.index("Gamma"), page.index("Beta"))
         self.assertLess(page.index("Beta"), page.index("Alpha"))
-        main = get("/")
-        self.assertIn('href="/results"', main)
+        main = get("/settings")
+        self.assertIn('href="/log"', main)
         self.assertNotIn("Alpha", main)
 
     def test_jobs_tab_lists_open_jobs_and_keeps_those_of_a_failed_check(self):
-        get = lambda: requests.get(self.url + "/results/jobs", auth=("owner", "pw"), timeout=5).text
-        self.assertEqual(requests.get(self.url + "/results/jobs", timeout=5).status_code, 401)
-        self.assertIn("Обходов ещё не было", get())
+        get = lambda: requests.get(self.url + "/", auth=("owner", "pw"), timeout=5).text
+        self.assertEqual(requests.get(self.url + "/", timeout=5).status_code, 401)
+        self.assertIn("Обходов сайтов ещё не было", get())
         with closing(jobwatch.open_db(self.db_path)) as db:
             db.executemany("INSERT INTO runs (id, started_at) VALUES (?, datetime('now'))", [(1,), (2,)])
             db.executemany("INSERT INTO checks (run_id, company, found, error) VALUES (?, ?, ?, ?)", [
@@ -234,27 +234,49 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(page.count("<strong>новая</strong>"), 1)
         self.assertEqual(page.count("Последняя проверка не удалась"), 1)
         self.assertIn("QA Beta", page)
-        self.assertIn('<a href="/results/jobs" aria-current=page>', page)
-        self.assertIn('<a href="/results" aria-current="page">', page)  # the sidebar
+        self.assertIn('<a href="/" aria-current=page>', page)
+        self.assertIn('<a href="/" aria-current="page">', page)  # the sidebar
+        self.assertIn('<a href="https://a.test/2" target="_blank" rel="noopener noreferrer">QA Open</a>', page)
         for absent in ("QA Closed", "QA Removed", "javascript:"):
             self.assertNotIn(absent, page)
 
     def test_settings_are_saved_and_scans_start(self):
         response = self.post("/settings", {"name": "Linear", "url": "https://jobs.ashbyhq.com/linear", "selector": "",
                                            "keyword": "QA", "times": "09:00", "day": "0", "chat_id": "1"})
-        self.assertEqual(response.headers["Location"], "/?done=saved")
+        self.assertEqual(response.headers["Location"], "/settings?done=saved")
         with closing(jobwatch.open_db(self.db_path)) as db:
             self.assertEqual(admin.load_settings(db)[0]["companies"][0]["name"], "Linear")
         self.assertEqual(self.post("/settings", {"keyword": "QA"}).status_code, 400)
         with patch.object(self.scanner, "start", return_value=True) as start:
             with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": ""}):
-                self.assertEqual(self.post("/scan", {}).headers["Location"], "/")
+                self.assertEqual(self.post("/scan", {}).headers["Location"], "/settings")
                 start.assert_not_called()
                 self.assertIn("Обход не запустится: не задан токен бота",
-                              requests.get(self.url + "/", auth=("owner", "pw"), timeout=5).text)
+                              requests.get(self.url + "/settings", auth=("owner", "pw"), timeout=5).text)
             with patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "test"}):
-                self.assertEqual(self.post("/scan", {}).headers["Location"], "/")
+                self.assertEqual(self.post("/scan", {"only": ""}).headers["Location"], "/settings")
+                self.assertIsNone(start.call_args.kwargs["only"])
+                self.assertEqual(self.post("/scan", {"only": "sites"}).headers["Location"], "/settings")
+                self.assertEqual(start.call_args.kwargs["only"], "sites")
+                self.assertEqual(self.post("/scan", {"only": "--debug"}).status_code, 400)
         self.assertEqual(start.call_args.args[0]["keywords"], ["QA"])
+
+    def test_only_a_full_scan_covers_the_schedule(self):
+        with patch.object(admin.subprocess, "Popen") as popen, patch.object(admin.threading, "Thread"), patch.object(admin, "event"):
+            for only in ("sites", "hirehi", None):
+                self.scanner.start(CONFIG, only=only)
+                command = popen.call_args.args[0]
+                self.assertEqual(command[command.index("--only") + 1] if "--only" in command else None, only)
+                self.scanner._follow(Mock(stdout=[], wait=Mock(return_value=0)), command[5])
+                self.assertEqual(self.scanner.last_attempt, None if only else self.scanner.finished)
+
+    def test_settings_wait_for_the_scan_to_end(self):
+        self.scanner.process = Mock()
+        form = {"name": "A", "url": "https://a.test", "selector": "", "keyword": "QA", "times": "09:00", "day": "0", "chat_id": "1"}
+        for path, data in (("/settings", form), ("/import", {"yaml": "companies: [{name: A, url: 'https://a.test'}]\nkeywords: [QA]"})):
+            answer = self.post(path, data)
+            self.assertEqual(answer.status_code, 400)
+            self.assertIn(admin.LOCKED, answer.text)
 
     def test_problems_point_at_their_fields(self):
         page = self.post("/settings", {"name": "Linear", "url": "linear.app", "selector": "", "keyword": "QA",
